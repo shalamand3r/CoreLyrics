@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 LIBRARY_NAME = libCoreLyrics
 libCoreLyrics_FILES = CoreLyrics.m ProviderModels.m DateLyricsProviderTiming.m vendor/qrc/DateLyricsQRCDes.m
 libCoreLyrics_CFLAGS = -fobjc-arc -I$(THEOS_PROJECT_DIR) -Wall -Wextra -Wno-unused-function -Wno-unused-parameter
-libCoreLyrics_FRAMEWORKS = Foundation QuartzCore
+libCoreLyrics_FRAMEWORKS = Foundation QuartzCore Network
 libCoreLyrics_LIBRARIES = z
 libCoreLyrics_INSTALL_PATH = /usr/lib
 include $(THEOS_MAKE_PATH)/library.mk

@@ -36,8 +36,12 @@ static NSString *DateLyricsDecodeQRC(NSString *hex) {
 static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, NSTimeInterval duration, BOOL netease) {
     if (body.length == 0 || body.length > DateLyricsMaximumTimingBytes) return nil;
     static NSRegularExpression *linePattern, *qrcWordPattern, *yrcWordPattern;
+    static NSCharacterSet *sung; // everything but punctuation and signs
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        NSMutableCharacterSet *silent = [NSCharacterSet.punctuationCharacterSet mutableCopy];
+        [silent formUnionWithCharacterSet:NSCharacterSet.symbolCharacterSet];
+        sung = silent.invertedSet;
         linePattern = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d+),(\\d+)\\]([\\s\\S]*?)(?=\\[\\d+,\\d+\\]|$)" options:0 error:nil];
         qrcWordPattern = [NSRegularExpression regularExpressionWithPattern:@"(.*?)\\((\\d+),(\\d+)\\)" options:0 error:nil];
         yrcWordPattern = [NSRegularExpression regularExpressionWithPattern:@"\\((\\d+),(\\d+),\\d+\\)(.*?)(?=\\(\\d+,\\d+,\\d+\\)|$)" options:0 error:nil];
@@ -48,6 +52,8 @@ static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, 
         double end = begin + [[body substringWithRange:[match rangeAtIndex:2]] doubleValue] / 1000.0;
         if (!isfinite(begin) || !isfinite(end) || begin < 0 || end <= begin ||
             (isfinite(duration) && duration > 0 && begin >= duration)) continue;
+        // a copy that runs a little longer than the playing recording keeps its timing up to the end.
+        double writtenEnd = end;
         if (isfinite(duration) && duration > 0) end = MIN(end, duration);
         NSString *raw = [body substringWithRange:[match rangeAtIndex:3]];
         raw = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -56,7 +62,7 @@ static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, 
         NSMutableArray *words = [NSMutableArray array];
         NSMutableString *text = [NSMutableString string];
         NSMutableString *separator = [NSMutableString string];
-        BOOL valid = YES;
+        BOOL valid = YES, pastEnd = NO;
         NSUInteger cursor = 0;
         double previousEnd = begin;
         for (NSTextCheckingResult *token in [pattern matchesInString:raw options:0 range:NSMakeRange(0, raw.length)]) {
@@ -65,11 +71,11 @@ static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, 
             NSString *fragment = [raw substringWithRange:[token rangeAtIndex:netease ? 3 : 1]];
             double wordBegin = [[raw substringWithRange:[token rangeAtIndex:netease ? 1 : 2]] doubleValue] / 1000.0;
             double wordEnd = wordBegin + [[raw substringWithRange:[token rangeAtIndex:netease ? 2 : 3]] doubleValue] / 1000.0;
-            // netease emits punctuation as zero-duration tokens. attach it to
+            // netease emits punctuation and signs such as ~ as zero-duration tokens. attach it to
             // the adjacent word rather than inventing a sung-word duration.
             if (wordEnd == wordBegin && fragment.length &&
-                [[fragment stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] rangeOfCharacterFromSet:NSCharacterSet.punctuationCharacterSet.invertedSet].location == NSNotFound &&
-                wordBegin >= begin && wordBegin <= end) {
+                [[fragment stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] rangeOfCharacterFromSet:sung].location == NSNotFound &&
+                wordBegin >= begin && wordBegin <= writtenEnd) {
                 if (words.count) {
                     NSMutableDictionary *last = [words.lastObject mutableCopy];
                     last[@"t"] = [last[@"t"] stringByAppendingString:fragment];
@@ -79,7 +85,8 @@ static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, 
                 continue;
             }
             if (!isfinite(wordBegin) || !isfinite(wordEnd) || wordBegin < begin - 0.001 ||
-                wordBegin < previousEnd - 0.02 || wordEnd > end + 0.001 || wordEnd <= wordBegin) { valid = NO; break; }
+                wordBegin < previousEnd - 0.02 || wordEnd > writtenEnd + 0.001 || wordEnd <= wordBegin) { valid = NO; break; }
+            if (wordBegin >= end) { pastEnd = YES; cursor = raw.length; break; }
             previousEnd = wordEnd;
             if ([fragment stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length == 0) {
                 [separator appendString:fragment];
@@ -98,6 +105,7 @@ static NSArray<NSDictionary *> *DateLyricsParseProviderWordText(NSString *body, 
             if (raw.length) [lines addObject:@{@"begin": @(begin), @"end": @(end), @"text": raw}];
             continue;
         }
+        if (valid && pastEnd && words.count == 0) continue;
         if (!valid || cursor != raw.length || words.count == 0) return nil;
         if (separator.length) {
             NSMutableDictionary *last = [words.lastObject mutableCopy];
@@ -132,11 +140,14 @@ NSArray<NSDictionary *> *DateLyricsNetEaseWordLines(id body, NSTimeInterval dura
     return [body isKindOfClass:NSString.class] ? DateLyricsParseProviderWordText(body, duration, YES) : nil;
 }
 
-NSString *DateLyricsQQWordURL(NSString *songMID) {
+NSString *DateLyricsQQWordURL(NSString *songMID, BOOL withLines) {
     if (!songMID.length || songMID.length > 32 || [songMID rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location != NSNotFound) return nil;
-    NSDictionary *payload = @{@"comm": @{@"ct": @19, @"cv": @0, @"tmeAppID": @"qqmusiclight"},
-        @"req_0": @{@"module": @"music.musichallSong.PlayLyricInfo", @"method": @"GetPlayLyricInfo",
-            @"param": @{@"songMID": songMID, @"platform": @0, @"needNew": @1, @"crypt": @1, @"qrc": @1, @"trans": @0, @"roma": @0}}};
+    NSDictionary *(^ask)(NSNumber *) = ^(NSNumber *words) {
+        return @{@"module": @"music.musichallSong.PlayLyricInfo", @"method": @"GetPlayLyricInfo",
+            @"param": @{@"songMID": songMID, @"platform": @0, @"needNew": @1, @"crypt": words, @"qrc": words, @"trans": @0, @"roma": @0}};
+    };
+    NSMutableDictionary *payload = [@{@"comm": @{@"ct": @19, @"cv": @0, @"tmeAppID": @"qqmusiclight"}, @"req_0": ask(@1)} mutableCopy];
+    if (withLines) payload[@"req_1"] = ask(@0);
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     NSCharacterSet *safe = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];

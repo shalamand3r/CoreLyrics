@@ -77,10 +77,18 @@ static void DateLyricsMusixmatchRequest(DateLyricsMusixmatchTask *owner, NSStrin
                                startedAt > 0.0 ? CACurrentMediaTime() - startedAt : -1.0,
                                (long)resultError.code);
             if (gPerformanceLogging) CLDiagnosticAppend(DLCCacheRoot(), @"CoreLyrics", YES, [NSString stringWithFormat:@"event=http-finish host=%@ status=%ld bytes=%lu seconds=%.3f errorCode=%ld", url.host, (long)http.statusCode, (unsigned long)data.length, CACurrentMediaTime() - startedAt, (long)resultError.code]);
-            if (resultError || http.statusCode == 429 || http.statusCode >= 500) {
+            if (resultError && !expired && DLCErrorIsOffline(resultError)) {
+                // offline is not a provider fault: no health penalty, no retry. the path monitor says when it is over.
+                NSArray *affected = owner ? @[owner] : [gMusixmatchTokenWaiters copy];
+                for (DLCoreProviderTask *task in affected) task.wasOffline = YES;
+                if (owner) { DLCFinishTask(owner, @"Offline"); return; }
+            } else if (resultError || http.statusCode == 429 || http.statusCode >= 500) {
                 NSArray *affected = owner ? @[owner] : [gMusixmatchTokenWaiters copy];
                 DLCProviderFailed(owner.provider ?: @"musixmatch", http);
-                for (DLCoreProviderTask *task in affected) task.hadTransportFailure = YES;
+                for (DLCoreProviderTask *task in affected) {
+                    task.hadTransportFailure = YES;
+                    task.timedOut |= resultError.code == NSURLErrorTimedOut;
+                }
                 if (owner) {
                     DLCFinishTask(owner, @"Provider temporarily unavailable");
                     return;
@@ -91,7 +99,7 @@ static void DateLyricsMusixmatchRequest(DateLyricsMusixmatchTask *owner, NSStrin
     }];
     weakNetworkTask = networkTask;
     gDateLyricsProviderRequests[requestKey] = networkTask;
-    if (timeout != DateLyricsUnlimitedRequestTimeout) {
+    {
         deadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gLyricsQueue);
         dispatch_source_set_timer(deadline, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)), DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(deadline, ^{
@@ -125,10 +133,13 @@ static id DateLyricsMusixmatchFindJSONValue(id object, NSString *key) {
 
 // remove catalog annotations, while retaining subtitles and performance versions
 // (live, acoustic, remix, clean, sped up...) that can change lyrics or timing.
-static BOOL DateLyricsIsRemovableMetadataAnnotation(NSString *annotation, BOOL isTitle) {
+// samelength also drops labels that are only harmless when both recordings are equally long.
+typedef NS_ENUM(NSInteger, DateLyricsMetadataKind) { DateLyricsMetadataArtist, DateLyricsMetadataTitle, DateLyricsMetadataTitleSameLength };
+static BOOL DateLyricsIsRemovableMetadataAnnotation(NSString *annotation, DateLyricsMetadataKind kind) {
     NSString *normalized = DateLyricsMusixmatchNormalizedString(annotation);
     static NSRegularExpression *feature;
     static NSRegularExpression *edition;
+    static NSRegularExpression *sameLength;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         feature = [NSRegularExpression regularExpressionWithPattern:@"^(?:feat|featuring|ft)\\s+.+$" options:0 error:nil];
@@ -137,19 +148,27 @@ static BOOL DateLyricsIsRemovableMetadataAnnotation(NSString *annotation, BOOL i
             @"(?:\\d+(?:st|nd|rd|th)?\\s+)?anniversary(?:\\s+edition)?";
         edition = [NSRegularExpression regularExpressionWithPattern:
             [NSString stringWithFormat:@"^(?:%@)(?:\\s+(?:%@))*$", descriptor, descriptor] options:0 error:nil];
+        sameLength = [NSRegularExpression regularExpressionWithPattern:@"^(?:(?:with|from)\\s+.+|bonus\\s+track(?:\\s+version)?|"
+            @"(?:(?:original|album|single|radio|lp|digital|digitally|mono|stereo|explicit|remaster|remastered|version|edit|\\d{4})(?:\\s+|$))+|"
+            @"(?:original|radio|stereo|mono|\\d{4}|\\s)+mix)$" options:0 error:nil];
     });
     NSRange range = NSMakeRange(0, normalized.length);
     return [feature firstMatchInString:normalized options:0 range:range] != nil ||
-        (isTitle && [edition firstMatchInString:normalized options:0 range:range] != nil);
+        (kind != DateLyricsMetadataArtist && [edition firstMatchInString:normalized options:0 range:range] != nil) ||
+        (kind == DateLyricsMetadataTitleSameLength && [sameLength firstMatchInString:normalized options:0 range:range] != nil);
 }
 
-static NSString *DateLyricsCleanMetadata(NSString *value, BOOL isTitle) {
+static NSString *DateLyricsCleanMetadata(NSString *value, DateLyricsMetadataKind kind) {
     if (![value isKindOfClass:NSString.class] || value.length == 0) return @"";
+    BOOL isTitle = kind != DateLyricsMetadataArtist;
     NSMutableString *cleaned = [value mutableCopy];
+    // asian catalogs write the same brackets full width.
+    for (NSArray *pair in @[@[@"（", @"("], @[@"）", @")"], @[@"【", @"["], @[@"】", @"]"], @[@"［", @"["], @[@"］", @"]"]])
+        [cleaned replaceOccurrencesOfString:pair[0] withString:pair[1] options:NSLiteralSearch range:NSMakeRange(0, cleaned.length)];
     for (NSValue *group in [DateLyricsBracketedRanges(cleaned, YES) reverseObjectEnumerator]) {
         NSRange range = group.rangeValue;
         NSString *annotation = [cleaned substringWithRange:NSMakeRange(range.location + 1, range.length - 2)];
-        if (DateLyricsIsRemovableMetadataAnnotation(annotation, isTitle)) {
+        if (DateLyricsIsRemovableMetadataAnnotation(annotation, kind)) {
             [cleaned replaceCharactersInRange:range withString:@" "];
         }
     }
@@ -165,7 +184,7 @@ static NSString *DateLyricsCleanMetadata(NSString *value, BOOL isTitle) {
     [feature replaceMatchesInString:cleaned options:0 range:NSMakeRange(0, cleaned.length) withTemplate:@""];
     while (isTitle) {
         NSTextCheckingResult *separator = [dash matchesInString:cleaned options:0 range:NSMakeRange(0, cleaned.length)].lastObject;
-        if (!separator || !DateLyricsIsRemovableMetadataAnnotation([cleaned substringFromIndex:NSMaxRange(separator.range)], YES)) break;
+        if (!separator || !DateLyricsIsRemovableMetadataAnnotation([cleaned substringFromIndex:NSMaxRange(separator.range)], kind)) break;
         [cleaned deleteCharactersInRange:NSMakeRange(separator.range.location, cleaned.length - separator.range.location)];
     }
     NSString *trimmed = DateLyricsCollapseWhitespace(cleaned);
@@ -173,11 +192,11 @@ static NSString *DateLyricsCleanMetadata(NSString *value, BOOL isTitle) {
 }
 
 static NSString *DateLyricsCleanTrackTitle(NSString *title) {
-    return DateLyricsCleanMetadata(title, YES);
+    return DateLyricsCleanMetadata(title, DateLyricsMetadataTitle);
 }
 
 static NSString *DateLyricsCleanArtist(NSString *artist) {
-    return DateLyricsCleanMetadata(artist, NO);
+    return DateLyricsCleanMetadata(artist, DateLyricsMetadataArtist);
 }
 
 // a spaced slash is a list separator; an embedded slash belongs to the act's
@@ -204,6 +223,40 @@ static BOOL DateLyricsTitleMatches(NSString *rawWanted, NSString *rawCandidate) 
     // overlapping lyric text is useful when merging timing, but overlapping
     // title words are not evidence that two catalog entries are the same song.
     return wanted.length > 0 && [wanted isEqualToString:candidate];
+}
+
+// titles that differ only by a label such as "single version" are the same song when the length agrees too.
+static BOOL DateLyricsTitleMatchesAtLength(NSString *rawWanted, NSString *rawCandidate, double difference) {
+    if (DateLyricsTitleMatches(rawWanted, rawCandidate)) return YES;
+    if (difference > 3.0 || ![rawWanted isKindOfClass:NSString.class] || ![rawCandidate isKindOfClass:NSString.class]) return NO;
+    NSMutableArray<NSString *> *plain = [NSMutableArray array];
+    for (NSString *title in @[rawWanted, rawCandidate]) {
+        NSString *text = DateLyricsMusixmatchNormalizedString(DateLyricsCleanMetadata(title, DateLyricsMetadataTitleSameLength));
+        [plain addObject:[text stringByReplacingOccurrencesOfString:@"\\bpt\\b" withString:@"part" options:NSRegularExpressionSearch range:NSMakeRange(0, text.length)]];
+    }
+    return plain[0].length > 0 && [plain[0] isEqualToString:plain[1]];
+}
+
+// every name in a credit, split at guests, separators and joining words, in comparable form.
+static NSSet<NSString *> *DateLyricsCreditedArtists(NSString *artist, BOOL *isList) {
+    static NSRegularExpression *guest, *joiner;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        guest = [NSRegularExpression regularExpressionWithPattern:@"\\s*[(\\[]?\\s*\\b(?:feat(?:uring)?|ft)\\b\\.?\\s+" options:NSRegularExpressionCaseInsensitive error:nil];
+        joiner = [NSRegularExpression regularExpressionWithPattern:@"\\s+(?:&|\\+|and|x|×)\\s+" options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSString *listed = [guest stringByReplacingMatchesInString:artist options:0 range:NSMakeRange(0, artist.length) withTemplate:@";"];
+    NSArray<NSString *> *parts = DateLyricsSplitArtists(listed);
+    *isList = parts.count > 1;
+    NSMutableSet *names = [NSMutableSet set];
+    for (NSString *part in parts) {
+        NSString *split = [joiner stringByReplacingMatchesInString:part options:0 range:NSMakeRange(0, part.length) withTemplate:@";"];
+        for (NSString *name in [split componentsSeparatedByString:@";"]) {
+            NSString *normalized = DateLyricsMusixmatchNormalizedString(name);
+            if (normalized.length) [names addObject:normalized];
+        }
+    }
+    return names;
 }
 
 static BOOL DateLyricsArtistMatches(NSString *rawWanted, NSString *rawCandidate) {
@@ -238,7 +291,13 @@ static BOOL DateLyricsArtistMatches(NSString *rawWanted, NSString *rawCandidate)
         }
     }
 
-    return NO;
+    // "a & b" can be two artists or the name of one act. treat it as two only when the other
+    // side lists its artists one by one, and then every name of the shorter credit has to be there.
+    BOOL wantedIsList = NO, candidateIsList = NO;
+    NSSet *wantedNames = DateLyricsCreditedArtists(rawWanted, &wantedIsList);
+    NSSet *candidateNames = DateLyricsCreditedArtists(rawCandidate, &candidateIsList);
+    if ((!wantedIsList && !candidateIsList) || MIN(wantedNames.count, candidateNames.count) < 2) return NO;
+    return [wantedNames isSubsetOfSet:candidateNames] || [candidateNames isSubsetOfSet:wantedNames];
 }
 
 // bounded edit distance on composed characters, after the existing metadata
@@ -312,16 +371,20 @@ static BOOL DateLyricsFuzzyTitleMatches(NSString *wanted, NSString *candidate) {
     return DateLyricsNameSimilarity(left, right) >= 0.90;
 }
 
-static BOOL DateLyricsMetadataMatchesStrictly(NSString *title, NSString *artist, DateLyricsMusixmatchTask *task) {
-    return DateLyricsTitleMatches(task.title, title) && DateLyricsArtistMatches(task.artist, artist);
+static double DateLyricsDurationDifference(id duration, DateLyricsMusixmatchTask *task) {
+    double returned = DateLyricsJSONDouble(duration, 0.0);
+    return returned > 0.0 && task.duration > 0.0 ? fabs(returned - task.duration) : DBL_MAX;
+}
+
+static BOOL DateLyricsMetadataMatchesStrictly(NSString *title, NSString *artist, id duration, DateLyricsMusixmatchTask *task) {
+    return DateLyricsTitleMatchesAtLength(task.title, title, DateLyricsDurationDifference(duration, task)) && DateLyricsArtistMatches(task.artist, artist);
 }
 
 static BOOL DateLyricsProviderTrackIsTrusted(NSString *title, NSString *artist, id duration, DateLyricsMusixmatchTask *task) {
-    BOOL titleMatches = DateLyricsTitleMatches(task.title, title);
+    __unused double returnedDuration = DateLyricsJSONDouble(duration, 0.0);
+    double difference = DateLyricsDurationDifference(duration, task);
+    BOOL titleMatches = DateLyricsTitleMatchesAtLength(task.title, title, difference);
     BOOL artistMatches = DateLyricsArtistMatches(task.artist, artist);
-    double returnedDuration = DateLyricsJSONDouble(duration, 0.0);
-    double difference = returnedDuration > 0.0 && task.duration > 0.0
-        ? fabs(returnedDuration - task.duration) : DBL_MAX;
     BOOL fuzzyArtist = NO, fuzzyTitle = NO;
     // short titles (under 6 chars, e.g. "need", "red", "run") are prone to false positives; require exact title match even in relaxed mode.
     BOOL isShortTitle = DateLyricsMusixmatchNormalizedString(DateLyricsCleanTrackTitle(task.title)).length <= 5;
@@ -348,7 +411,7 @@ static BOOL DateLyricsProviderTrackIsTrusted(NSString *title, NSString *artist, 
 }
 
 static NSArray<NSDictionary *> *DateLyricsProviderQueries(DateLyricsMusixmatchTask *task) {
-    NSString *title = DateLyricsCleanTrackTitle(task.title);
+    NSString *title = DateLyricsCleanMetadata(task.title, DateLyricsMetadataTitleSameLength);
     NSString *artist = DateLyricsCleanArtist(task.artist);
     NSString *primaryArtist = DateLyricsSplitArtists(artist).firstObject ?: artist;
     NSArray *variants = @[
@@ -370,8 +433,9 @@ static NSArray<NSDictionary *> *DateLyricsRankProviderCandidates(NSArray *candid
         if (DateLyricsProviderTrackIsTrusted(candidate[@"title"], candidate[@"artist"], candidate[@"duration"], task)) [trusted addObject:candidate];
     }
     return [trusted sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
-        BOOL leftStrict = DateLyricsMetadataMatchesStrictly(left[@"title"], left[@"artist"], task);
-        BOOL rightStrict = DateLyricsMetadataMatchesStrictly(right[@"title"], right[@"artist"], task);
+        // without relaxed matching only strict matches are trusted, so there is nothing to compare.
+        BOOL leftStrict = !gDateLyricsRelaxedMatching || DateLyricsMetadataMatchesStrictly(left[@"title"], left[@"artist"], left[@"duration"], task);
+        BOOL rightStrict = !gDateLyricsRelaxedMatching || DateLyricsMetadataMatchesStrictly(right[@"title"], right[@"artist"], right[@"duration"], task);
         if (leftStrict != rightStrict) return leftStrict ? NSOrderedAscending : NSOrderedDescending;
         double ld = DateLyricsJSONDouble(left[@"duration"], 0.0), rd = DateLyricsJSONDouble(right[@"duration"], 0.0);
         double ldelta = ld > 0.0 && task.duration > 0.0 ? fabs(ld - task.duration) : DBL_MAX;
@@ -618,10 +682,8 @@ static BOOL DateLyricsSerializeMusixmatchLines(NSInteger storeID, NSArray<DateLy
 
 static BOOL DateLyricsMusixmatchTaskIsCurrent(DateLyricsMusixmatchTask *task);
 
-static void DateLyricsMusixmatchFinishTask(DateLyricsMusixmatchTask *task, NSString *reason);
 static void DateLyricsMusixmatchEnsureToken(DateLyricsMusixmatchTask *task, BOOL forceRefresh);
 static NSDictionary *DateLyricsMusixmatchJSON(NSData *data);
-static void DateLyricsStepFallback(DateLyricsMusixmatchTask *task, NSString *reason);
 
 static NSString *DateLyricsUnescapeLRC(NSString *lrc) {
     if (!lrc || lrc.length == 0) return @"";
@@ -687,7 +749,7 @@ static NSString *DateLyricsProviderSearchURL(NSString *provider, NSDictionary *q
         return [NSString stringWithFormat:@"https://api.megalobiz.com/api/public/v1/search?q=%@", DateLyricsMusixmatchPercentEncode(words)];
     }
     if ([provider isEqualToString:@"netease"]) {
-        return [NSString stringWithFormat:@"https://music.163.com/api/cloudsearch/pc?s=%@&type=1&limit=10", DateLyricsMusixmatchPercentEncode(words)];
+        return [NSString stringWithFormat:@"https://interface3.music.163.com/api/cloudsearch/pc?s=%@&type=1&limit=10", DateLyricsMusixmatchPercentEncode(words)];
     }
     NSDictionary *payload = @{
         @"comm": @{ @"ct": @26, @"cv": @0 },
@@ -697,6 +759,24 @@ static NSString *DateLyricsProviderSearchURL(NSString *provider, NSDictionary *q
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
     return [NSString stringWithFormat:@"https://u.y.qq.com/cgi-bin/musicu.fcg?data=%@", DateLyricsMusixmatchPercentEncode(json)];
+}
+
+// qq's short name leaves out every label. put back the ones that name another recording, such as
+// "(live)" or "(remix)", but not display-only content ratings.
+static NSString *DateLyricsQQTitle(NSDictionary *song) {
+    NSString *full = DateLyricsJSONString(song[@"title"]);
+    NSString *name = DateLyricsJSONString(song[@"name"]) ?: full ?: DateLyricsJSONString(song[@"songname"]) ?: @"";
+    if (!name.length || full.length <= name.length || ![full hasPrefix:name]) return name;
+    static NSRegularExpression *version, *rating;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        version = [NSRegularExpression regularExpressionWithPattern:@"\\b(?:live|acoustic|remix|mix|instrumental|karaoke|cover|demo|clean|sped up|speed up|slowed|reverb|edit|extended|version|ver)\\b|伴奏|现场|現場" options:0 error:nil];
+        rating = [NSRegularExpression regularExpressionWithPattern:@"\\s*\\|?\\s*\\bexplicit\\b\\s*\\|?\\s*" options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSString *label = [full substringFromIndex:name.length];
+    NSString *normalized = DateLyricsMusixmatchNormalizedString(label);
+    if (![version firstMatchInString:normalized options:0 range:NSMakeRange(0, normalized.length)]) return name;
+    return [name stringByAppendingString:[rating stringByReplacingMatchesInString:label options:0 range:NSMakeRange(0, label.length) withTemplate:@""]];
 }
 
 static NSArray<NSDictionary *> *DateLyricsProviderCandidates(NSString *provider, id json, BOOL exact) {
@@ -752,9 +832,7 @@ static NSArray<NSDictionary *> *DateLyricsProviderCandidates(NSString *provider,
             identifier = DateLyricsJSONString(song[@"mid"]) ?: DateLyricsJSONString(song[@"songmid"]);
         }
         if (identifier.length == 0) continue;
-        // qq's canonical name excludes display-only content-rating labels.
-        NSString *title = DateLyricsJSONString(song[@"name"]) ?: DateLyricsJSONString(song[@"title"])
-            ?: DateLyricsJSONString(song[@"songname"]) ?: @"";
+        NSString *title = netease ? DateLyricsJSONString(song[@"name"]) ?: @"" : DateLyricsQQTitle(song);
         NSDictionary *album = DateLyricsJSONDictionary(song[netease ? @"al" : @"album"]);
         [candidates addObject:@{ @"title": title, @"artist": [artists componentsJoinedByString:@"; "],
             @"album": DateLyricsJSONString(album[@"name"]) ?: @"", @"id": identifier,
@@ -763,7 +841,6 @@ static NSArray<NSDictionary *> *DateLyricsProviderCandidates(NSString *provider,
     return candidates;
 }
 
-static void DateLyricsProviderSearch(DateLyricsMusixmatchTask *task);
 static void DateLyricsProviderTryCandidate(DateLyricsMusixmatchTask *task);
 
 static NSArray<DateLyricsTimedLine *> *DateLyricsProviderTimedLines(NSArray<NSDictionary *> *entries) {
@@ -787,7 +864,42 @@ static NSArray<DateLyricsTimedLine *> *DateLyricsProviderTimedLines(NSArray<NSDi
     return lines;
 }
 
+static BOOL DateLyricsIsSongHeading(NSString *text, DateLyricsMusixmatchTask *task) {
+    static NSRegularExpression *dash;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ dash = [NSRegularExpression regularExpressionWithPattern:@"\\s[-–—]\\s" options:0 error:nil]; });
+    NSString *title = DateLyricsMusixmatchNormalizedString(DateLyricsCleanTrackTitle(task.title));
+    for (NSTextCheckingResult *match in [dash matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+        NSString *left = [text substringToIndex:match.range.location], *right = [text substringFromIndex:NSMaxRange(match.range)];
+        if (([DateLyricsMusixmatchNormalizedString(left) hasPrefix:title] && DateLyricsArtistMatches(task.artist, right)) ||
+            ([DateLyricsMusixmatchNormalizedString(right) hasPrefix:title] && DateLyricsArtistMatches(task.artist, left))) return YES;
+    }
+    return NO;
+}
+
+// song databases open with "title - artist" and "lyrics by: ..." entries that nobody sings.
+static NSArray<DateLyricsTimedLine *> *DateLyricsWithoutOpeningCredits(NSArray<DateLyricsTimedLine *> *lines, DateLyricsMusixmatchTask *task) {
+    static NSRegularExpression *credit;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        credit = [NSRegularExpression regularExpressionWithPattern:
+            @"^(?:(?:lyrics?|lyricist|words|music|written|composed|composer|songwriters?|produced|producers?|executive producer|vocal producer|arranged|arrangement|arranger|"
+            @"mixed|mixing|mix(?:ing)? engineer|mastered|mastering|mastering engineer|recorded|recording|recording engineer|engineer(?:ed)?|programming|publisher|op|sp|isrc)"
+            @"(?:\\s*(?:&|and|/|,)\\s*(?:lyrics?|words|music|written|composed|produced|arranged|mixed|mastered|recorded))*(?:\\s+by)?|"
+            @"[作填]?[词詞]|作?曲|[编編]曲|[制製]作(?:人|公司)?|[监監]制|混音(?:[师師])?|母[带帶](?:[师師])?|[录錄]音(?:[师師])?|和[声聲]|吉他|[贝貝]斯|鼓|[键鍵][盘盤]|[弦絃][乐樂]|出品(?:人)?|[发發]行|企[划劃]|[统統][筹籌]|原唱|演唱|歌手)"
+            @"\\s*[:：]" options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSUInteger first = 0;
+    for (; first < lines.count; first++) {
+        NSString *text = lines[first].text;
+        if ([credit firstMatchInString:text options:0 range:NSMakeRange(0, text.length)]) continue;
+        if (first > 0 || !DateLyricsIsSongHeading(text, task)) break;
+    }
+    return first ? [lines subarrayWithRange:NSMakeRange(first, lines.count - first)] : lines;
+}
+
 static BOOL DateLyricsPublishProviderLines(DateLyricsMusixmatchTask *task, NSArray<DateLyricsTimedLine *> *lines) {
+    lines = DateLyricsWithoutOpeningCredits(lines, task);
     if (!DateLyricsMusixmatchTaskIsCurrent(task) || !lines.count || (task.relaxedMatch && !gDateLyricsRelaxedMatching)) return NO;
     BOOL hasWords = NO;
     for (DateLyricsTimedLine *line in lines) hasWords |= line.words.count > 0;
@@ -798,34 +910,108 @@ static BOOL DateLyricsPublishProviderLines(DateLyricsMusixmatchTask *task, NSArr
     return YES;
 }
 
-static void DateLyricsProviderFetchWordTiming(DateLyricsMusixmatchTask *task, NSDictionary *candidate) {
-    if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
+// a clean reply means the service looked, and this is all it has. anything else is asked again next time.
+static void DateLyricsNoteReply(DateLyricsMusixmatchTask *task, BOOL clean) {
+    if (clean) task.answered = YES; else task.unclear = YES;
+}
+static BOOL DateLyricsProviderReplyIsClean(NSString *provider, id json, NSInteger status) {
+    if ([provider isEqualToString:@"lrclib"]) return status == 404 || (status == 200 && ([json isKindOfClass:NSDictionary.class] || [json isKindOfClass:NSArray.class]));
+    NSDictionary *root = DateLyricsJSONDictionary(json);
+    if ([provider isEqualToString:@"megalobiz"]) return status == 404 || (status == 200 && DateLyricsJSONArray(root[@"results"]));
+    if (status != 200) return NO;
+    if ([provider isEqualToString:@"netease"]) return DateLyricsJSONDouble(root[@"code"], 0) == 200;
+    NSDictionary *part = DateLyricsJSONDictionary(root[@"req"]) ?: DateLyricsJSONDictionary(root[@"req_0"]);
+    double code = part ? DateLyricsJSONDouble(part[@"code"], -1) : 0;
+    // qq's answers for a song that has no lyrics: -1901 for lines, 24001 for words.
+    double top = DateLyricsJSONDouble(root[@"code"], -1);
+    return top == -1901 || (top == 0 && (code == 0 || code == 24001));
+}
+
+// qq and netease wrap plain lines in different ways.
+static NSArray<DateLyricsTimedLine *> *DateLyricsProviderLinesFromText(NSString *raw, NSTimeInterval duration) {
+    if (raw.length > 0 && ![raw containsString:@"["]) {
+        NSData *decoded = [[NSData alloc] initWithBase64EncodedString:raw options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (decoded) raw = [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding];
+    }
+    return DateLyricsMusixmatchLinesFromLRC(DateLyricsUnescapeLRC(raw), duration);
+}
+
+static void DateLyricsProviderFetchLines(DateLyricsMusixmatchTask *task, NSString *identifier) {
     BOOL netease = [task.provider isEqualToString:@"netease"];
-    NSString *url = netease ? DateLyricsNetEaseWordURL(candidate[@"id"]) : DateLyricsQQWordURL(candidate[@"id"]);
-    if (!url.length) { DateLyricsProviderTryCandidate(task); return; }
+    BOOL megalobiz = [task.provider isEqualToString:@"megalobiz"];
+    NSString *url = nil;
+    if (megalobiz) {
+        url = [NSString stringWithFormat:@"https://api.megalobiz.com/api/public/v1/lrc/%@?format=lrc", DateLyricsMusixmatchPercentEncode(identifier)];
+    } else if (netease) {
+        url = [NSString stringWithFormat:@"https://music.163.com/api/song/lyric?id=%@&lv=1&kv=1&tv=-1", identifier];
+    } else {
+        url = [NSString stringWithFormat:@"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%@&format=json&nobase64=1", DateLyricsMusixmatchPercentEncode(identifier)];
+    }
+    DateLyricsMusixmatchRequest(task, url, DateLyricsProviderHeaders(task.provider), ^(NSData *data, NSInteger status, NSError *error) {
+        dispatch_async(gLyricsQueue, ^{
+            if (!DateLyricsMusixmatchTaskIsCurrent(task)) { DateLyricsDebugLog(@"[Provider] stale callback ignored"); return; }
+            if (error || (status != 200 && status != 404)) {
+                DateLyricsNoteReply(task, NO);
+                DateLyricsStepFallback(task, @"Provider lyric request failed");
+                return;
+            }
+            NSArray *lines = nil;
+            if (megalobiz) {
+                lines = DateLyricsMusixmatchLinesFromLRC(DateLyricsUnescapeLRC(data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil), task.duration);
+            } else {
+                NSDictionary *json = DateLyricsMusixmatchJSON(data);
+                DateLyricsNoteReply(task, DateLyricsProviderReplyIsClean(task.provider, json, status));
+                if (netease && DateLyricsJSONNumber(json[@"pureMusic"]).boolValue) { DateLyricsProviderTryCandidate(task); return; }
+                lines = DateLyricsProviderLinesFromText(DateLyricsJSONString(netease ? DateLyricsJSONDictionary(json[@"lrc"])[@"lyric"] : json[@"lyric"]), task.duration);
+            }
+            if (status == 200) DateLyricsPublishProviderLines(task, lines);
+            // with highlighting on, another release of the song may still have the words.
+            if (task.hasUsableLines && !(gDateLyricsWordHighlighting && DateLyricsProviderHasWordTiming(task.provider))) { DateLyricsStepFallback(task, nil); return; }
+            DateLyricsProviderTryCandidate(task);
+        });
+    });
+}
+
+// one reply brings the words, and the lines for songs that have no words.
+static void DateLyricsProviderFetchWordTiming(DateLyricsMusixmatchTask *task, NSString *identifier) {
+    BOOL netease = [task.provider isEqualToString:@"netease"];
+    BOOL wantsLines = !task.hasUsableLines;
+    NSString *url = netease ? DateLyricsNetEaseWordURL(identifier) : DateLyricsQQWordURL(identifier, wantsLines);
+    if (!url.length) {
+        if (wantsLines) DateLyricsProviderFetchLines(task, identifier); else DateLyricsProviderTryCandidate(task);
+        return;
+    }
     DateLyricsMusixmatchRequest(task, url, DateLyricsProviderHeaders(task.provider), ^(NSData *data, NSInteger status, NSError *error) {
         dispatch_async(gLyricsQueue, ^{
             if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
-            NSDictionary *json = DateLyricsMusixmatchJSON(data);
+            NSDictionary *json = error || status != 200 ? nil : DateLyricsMusixmatchJSON(data);
+            BOOL clean = DateLyricsProviderReplyIsClean(task.provider, json, status);
+            if (!netease && wantsLines) {
+                double code = DateLyricsJSONDouble(DateLyricsJSONDictionary(json[@"req_1"])[@"code"], -1);
+                clean &= code == 0 || code == 24001 || code == -1901;
+            }
+            // netease answers instrumentals with a fixed notice instead of lyrics.
+            if (netease && DateLyricsJSONNumber(json[@"pureMusic"]).boolValue) { DateLyricsNoteReply(task, clean); DateLyricsProviderTryCandidate(task); return; }
             NSArray *entries = nil;
-            if (!error && status == 200) {
-                if (netease && DateLyricsJSONDouble(json[@"code"], 0) == 200) {
-                    entries = DateLyricsNetEaseWordLines(DateLyricsJSONDictionary(json[@"yrc"])[@"lyric"], task.duration);
-                } else if (!netease) {
-                    NSDictionary *response = DateLyricsJSONDictionary(json[@"req_0"]);
-                    NSDictionary *body = DateLyricsJSONDictionary(response[@"data"]);
-                    if (DateLyricsJSONDouble(json[@"code"], -1) == 0 && DateLyricsJSONDouble(response[@"code"], -1) == 0 && DateLyricsJSONDouble(body[@"qrc"], 0) == 1)
-                        entries = DateLyricsQQWordLines(body[@"lyric"], task.duration);
-                }
+            NSString *plain = nil;
+            if (netease && DateLyricsJSONDouble(json[@"code"], 0) == 200) {
+                entries = DateLyricsNetEaseWordLines(DateLyricsJSONDictionary(json[@"yrc"])[@"lyric"], task.duration);
+                plain = DateLyricsJSONString(DateLyricsJSONDictionary(json[@"lrc"])[@"lyric"]);
+            } else if (!netease && DateLyricsJSONDouble(json[@"code"], -1) == 0) {
+                NSDictionary *words = DateLyricsJSONDictionary(json[@"req_0"]), *body = DateLyricsJSONDictionary(words[@"data"]);
+                if (DateLyricsJSONDouble(words[@"code"], -1) == 0 && DateLyricsJSONDouble(body[@"qrc"], 0) == 1)
+                    entries = DateLyricsQQWordLines(body[@"lyric"], task.duration);
+                plain = DateLyricsJSONString(DateLyricsJSONDictionary(DateLyricsJSONDictionary(json[@"req_1"])[@"data"])[@"lyric"]);
             }
             NSArray *lines = DateLyricsProviderTimedLines(entries);
             BOOL hasWords = NO;
             for (DateLyricsTimedLine *line in lines) hasWords |= line.words.count > 0;
             DateLyricsDebugLog(@"[Provider:WORDS] provider=%@ status=%ld lines=%lu wordTiming=%d", task.provider, (long)status, (unsigned long)lines.count, hasWords);
-            if (hasWords && DateLyricsPublishProviderLines(task, lines)) { DateLyricsStepFallback(task, nil); return; }
-            // newer netease responses can also carry usable line lyrics.
-            if (netease && !task.hasUsableLines && !error && status == 200)
-                DateLyricsPublishProviderLines(task, DateLyricsMusixmatchLinesFromLRC(DateLyricsUnescapeLRC(DateLyricsJSONString(DateLyricsJSONDictionary(json[@"lrc"])[@"lyric"])), task.duration));
+            if (hasWords && DateLyricsPublishProviderLines(task, lines)) { DateLyricsNoteReply(task, clean); DateLyricsStepFallback(task, nil); return; }
+            if (!task.hasUsableLines) DateLyricsPublishProviderLines(task, DateLyricsProviderLinesFromText(plain, task.duration));
+            // a reply that makes no sense says nothing about the lines. the older address still has them.
+            DateLyricsNoteReply(task, clean);
+            if (wantsLines && !task.hasUsableLines && !clean) { DateLyricsProviderFetchLines(task, identifier); return; }
             DateLyricsProviderTryCandidate(task);
         });
     });
@@ -836,7 +1022,8 @@ static void DateLyricsProviderTryCandidate(DateLyricsMusixmatchTask *task) {
     BOOL lrclib = [task.provider isEqualToString:@"lrclib"];
     while (task.candidateIndex < task.candidates.count) {
         NSDictionary *candidate = task.candidates[task.candidateIndex++];
-        task.relaxedMatch = !DateLyricsMetadataMatchesStrictly(candidate[@"title"], candidate[@"artist"], task);
+        task.relaxedMatch = !DateLyricsMetadataMatchesStrictly(candidate[@"title"], candidate[@"artist"], candidate[@"duration"], task);
+        task.otherLength = DateLyricsDurationDifference(candidate[@"duration"], task) > 3.0;
         if (lrclib) {
             NSArray *lines = DateLyricsMusixmatchLinesFromLRC(candidate[@"synced"], task.duration);
             if (DateLyricsPublishProviderLines(task, lines)) { DateLyricsStepFallback(task, nil); return; }
@@ -847,48 +1034,8 @@ static void DateLyricsProviderTryCandidate(DateLyricsMusixmatchTask *task) {
         if (task.candidateFetches >= 3) break;
         [task.attemptedCandidates addObject:identifier];
         task.candidateFetches++;
-        if (task.hasUsableLines && gDateLyricsWordHighlighting && DateLyricsProviderHasWordTiming(task.provider)) {
-            DateLyricsProviderFetchWordTiming(task, candidate);
-            return;
-        }
-        BOOL netease = [task.provider isEqualToString:@"netease"];
-        BOOL megalobiz = [task.provider isEqualToString:@"megalobiz"];
-        NSString *url = nil;
-        if (megalobiz) {
-            url = [NSString stringWithFormat:@"https://api.megalobiz.com/api/public/v1/lrc/%@?format=lrc", DateLyricsMusixmatchPercentEncode(identifier)];
-        } else if (netease) {
-            url = [NSString stringWithFormat:@"https://music.163.com/api/song/lyric?id=%@&lv=1&kv=1&tv=-1", identifier];
-        } else {
-            url = [NSString stringWithFormat:@"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%@&format=json&nobase64=1", DateLyricsMusixmatchPercentEncode(identifier)];
-        }
-        DateLyricsMusixmatchRequest(task, url, DateLyricsProviderHeaders(task.provider), ^(NSData *data, NSInteger status, NSError *error) {
-            dispatch_async(gLyricsQueue, ^{
-                if (!DateLyricsMusixmatchTaskIsCurrent(task)) { DateLyricsDebugLog(@"[Provider] stale callback ignored"); return; }
-                if (error || (status != 200 && status != 404)) {
-                    DateLyricsStepFallback(task, @"Provider lyric request failed");
-                    return;
-                }
-                NSString *raw = nil;
-                if (megalobiz) {
-                    raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-                } else {
-                    NSDictionary *json = DateLyricsMusixmatchJSON(data);
-                    raw = DateLyricsJSONString(netease ? DateLyricsJSONDictionary(json[@"lrc"])[@"lyric"] : json[@"lyric"]);
-                    if (!netease && raw.length > 0 && ![raw containsString:@"["]) {
-                        NSData *decoded = [[NSData alloc] initWithBase64EncodedString:raw options:NSDataBase64DecodingIgnoreUnknownCharacters];
-                        if (decoded) raw = [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding];
-                    }
-                }
-                NSArray *lines = DateLyricsMusixmatchLinesFromLRC(DateLyricsUnescapeLRC(raw), task.duration);
-                if (status == 200) DateLyricsPublishProviderLines(task, lines);
-                if (gDateLyricsWordHighlighting && DateLyricsProviderHasWordTiming(task.provider)) {
-                    DateLyricsProviderFetchWordTiming(task, candidate);
-                    return;
-                }
-                if (task.hasUsableLines) { DateLyricsStepFallback(task, nil); return; }
-                DateLyricsProviderTryCandidate(task);
-            });
-        });
+        if (gDateLyricsWordHighlighting && DateLyricsProviderHasWordTiming(task.provider)) DateLyricsProviderFetchWordTiming(task, identifier);
+        else DateLyricsProviderFetchLines(task, identifier);
         return;
     }
     if (!lrclib && task.candidateFetches >= 3) { DateLyricsStepFallback(task, @"Provider candidate limit reached"); return; }
@@ -899,6 +1046,8 @@ static void DateLyricsProviderSearch(DateLyricsMusixmatchTask *task) {
     if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
     while (task.searchIndex < task.searchQueries.count) {
         NSUInteger stage = task.searchIndex++;
+        // the song was found with its artist and lines are on screen. the title alone only finds other songs.
+        if (task.hasUsableLines && task.candidateFetches > 0 && !task.otherLength && ![task.searchQueries[stage][@"artist"] length]) continue;
         BOOL exact = stage == 0;
         NSString *url = DateLyricsProviderSearchURL(task.provider, task.searchQueries[stage], task.duration, exact);
         if ([task.searchedURLs containsObject:url]) continue;
@@ -907,11 +1056,12 @@ static void DateLyricsProviderSearch(DateLyricsMusixmatchTask *task) {
         DateLyricsMusixmatchRequest(task, url, DateLyricsProviderHeaders(task.provider), ^(NSData *data, NSInteger status, NSError *error) {
             dispatch_async(gLyricsQueue, ^{
                 if (!DateLyricsMusixmatchTaskIsCurrent(task)) { DateLyricsDebugLog(@"[Provider] stale callback ignored"); return; }
+                id json = !error && data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                DateLyricsNoteReply(task, !error && DateLyricsProviderReplyIsClean(task.provider, json, status));
                 if (error || (status != 200 && status != 404)) {
                     DateLyricsStepFallback(task, @"Provider search request failed");
                     return;
                 }
-                id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
                 NSArray *candidates = status == 200 ? DateLyricsProviderCandidates(task.provider, json, exact) : @[];
                 DateLyricsDebugLog(@"[Provider:SEARCH] provider=%@ candidates=%lu", task.provider, (unsigned long)candidates.count);
                 task.candidates = DateLyricsRankProviderCandidates(candidates, task);
@@ -1026,7 +1176,6 @@ static BOOL DateLyricsMusixmatchTrackIsTrusted(NSDictionary *track, DateLyricsMu
 }
 
 static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task);
-static void DateLyricsMusixmatchBeginTokenLoad(void);
 
 static void DateLyricsMusixmatchFinishTokenLoad(NSString *token, NSString *reason) {
     gMusixmatchTokenRequestInFlight = NO;
@@ -1135,17 +1284,56 @@ static BOOL DateLyricsMusixmatchPublishSubtitle(DateLyricsMusixmatchTask *task) 
     return published;
 }
 
+// 200 with a result, 404 without one, 401 for a used-up token. a macro reply carries one status per call.
+static NSInteger DateLyricsMusixmatchStatus(NSDictionary *json, NSString *call) {
+    NSDictionary *message = DateLyricsJSONDictionary(json[@"message"]);
+    if (call) {
+        NSDictionary *calls = DateLyricsJSONDictionary(DateLyricsJSONDictionary(message[@"body"])[@"macro_calls"]);
+        message = DateLyricsJSONDictionary(DateLyricsJSONDictionary(calls[call])[@"message"]);
+    }
+    return (NSInteger)DateLyricsJSONDouble(DateLyricsJSONDictionary(message[@"header"])[@"status_code"], 0.0);
+}
+
+// a second question is only worth sending when the cleaned names differ from the first one's.
+static BOOL DateLyricsMusixmatchAskNextQuery(DateLyricsMusixmatchTask *task) {
+    if (task.searchIndex > 0 || task.searchQueries.count < 2) return NO;
+    NSDictionary *first = task.searchQueries[0], *next = task.searchQueries[1];
+    if (![next[@"artist"] length] || ([first[@"title"] isEqual:next[@"title"]] && [first[@"artist"] isEqual:next[@"artist"]])) return NO;
+    ++task.searchIndex;
+    DateLyricsMusixmatchFetchMacro(task);
+    return YES;
+}
+
 static BOOL DateLyricsMusixmatchCompleteWithSubtitle(DateLyricsMusixmatchTask *task, NSString *failureReason) {
     if (!DateLyricsMusixmatchTaskIsCurrent(task)) return NO;
     BOOL published = DateLyricsMusixmatchPublishSubtitle(task);
     if (task.hasUsableLines && !gDateLyricsWordHighlighting) {
         DateLyricsMusixmatchFinishTask(task, nil);
-    } else if (++task.searchIndex < task.searchQueries.count) {
-        DateLyricsMusixmatchFetchMacro(task);
-    } else {
+    } else if (!DateLyricsMusixmatchAskNextQuery(task)) {
         DateLyricsMusixmatchFinishTask(task, failureReason ?: @"No synchronized upgrade available");
     }
     return published;
+}
+
+// the service keeps timings for several lengths of one song.
+static double DateLyricsMusixmatchSyncLength(NSDictionary *json, BOOL words) {
+    return DateLyricsJSONDouble(DateLyricsMusixmatchFindJSONValue(json, words ? @"richsync_length" : @"subtitle_length"), 0.0);
+}
+
+static BOOL DateLyricsMusixmatchPublishRichsync(DateLyricsMusixmatchTask *task, NSDictionary *json) {
+    double length = DateLyricsMusixmatchSyncLength(json, YES);
+    BOOL known = length > 0.0 && task.duration > 0.0;
+    double off = known ? DateLyricsDurationDifference(@(length), task) : 0.0;
+    if (off > (task.appleTier == DateLyricsSyncTierLine ? 3.0 : 6.0)) return NO; // apple's own lines fit better
+    NSArray<DateLyricsTimedLine *> *lines = DateLyricsMusixmatchLinesFromBody(DateLyricsMusixmatchFindJSONValue(json, @"richsync_body"), task.duration);
+    BOOL hasWordTiming = NO;
+    for (DateLyricsTimedLine *line in lines) hasWordTiming |= line.words.count > 0;
+    DateLyricsDebugLog(@"[Musixmatch] rich-sync parsedLines=%lu words=%d", (unsigned long)lines.count, hasWordTiming);
+    BOOL otherLength = task.otherLength;
+    if (known) task.otherLength = off > 3.0;
+    if (!hasWordTiming || !DateLyricsPublishProviderLines(task, lines)) { task.otherLength = otherLength; return NO; }
+    DateLyricsDebugLog(@"[Musixmatch] loaded %lu word-synced lines for storeID=%ld", (unsigned long)lines.count, (long)task.storeID);
+    return YES;
 }
 
 static void DateLyricsMusixmatchFetchRichsync(DateLyricsMusixmatchTask *task) {
@@ -1165,21 +1353,9 @@ static void DateLyricsMusixmatchFetchRichsync(DateLyricsMusixmatchTask *task) {
                 return;
             }
             NSDictionary *json = DateLyricsMusixmatchJSON(data);
-            id body = DateLyricsMusixmatchFindJSONValue(json, @"richsync_body");
-            NSArray<DateLyricsTimedLine *> *lines = DateLyricsMusixmatchLinesFromBody(body, task.duration);
-            BOOL hasWordTiming = NO;
-            for (DateLyricsTimedLine *line in lines) {
-                if (line.words.count > 0) {
-                    hasWordTiming = YES;
-                    break;
-                }
-            }
-            DateLyricsDebugLog(@"[Musixmatch] rich-sync response status=%ld parsedLines=%lu",
-                               (long)status, (unsigned long)lines.count);
-            if (!error && status >= 200 && status < 300 && lines.count > 0 && hasWordTiming &&
-                DateLyricsPublishProviderLines(task, lines)) {
-                DateLyricsDebugLog(@"[Musixmatch] loaded %lu word-synced lines for storeID=%ld",
-                                   (unsigned long)lines.count, (long)task.storeID);
+            NSInteger answer = DateLyricsMusixmatchStatus(json, nil);
+            DateLyricsNoteReply(task, !error && (answer == 200 || answer == 404));
+            if (!error && status >= 200 && status < 300 && DateLyricsMusixmatchPublishRichsync(task, json)) {
                 DateLyricsMusixmatchFinishTask(task, nil);
                 return;
             }
@@ -1198,9 +1374,8 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
     NSDictionary *query = task.searchQueries[task.searchIndex];
     NSString *queryTitle = query[@"title"], *queryArtist = query[@"artist"];
     task.subtitleBody = nil;
-    task.matchedTrack = nil;
     task.commontrackID = 0;
-    NSDictionary *parameters = @{
+    NSMutableDictionary *parameters = [@{
         @"namespace": @"lyrics_richsynched",
         @"subtitle_format": @"lrc",
         @"q_track": queryTitle,
@@ -1208,7 +1383,8 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
         @"q_album": query[@"album"],
         @"q_duration": task.duration > 0.0 ? @((NSInteger)llround(task.duration)) : @"",
         @"usertoken": gMusixmatchUserToken
-    };
+    } mutableCopy];
+    if (gDateLyricsWordHighlighting) parameters[@"optional_calls"] = @"track.richsync"; // word timing in the same reply
     DateLyricsDebugLog(@"[Musixmatch] matching request=%ld duration=%.0f",
                        (long)task.storeID, task.duration);
     DateLyricsMusixmatchRequest(task, DateLyricsMusixmatchURL(@"macro.subtitles.get", parameters),
@@ -1224,15 +1400,16 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
                 return;
             }
             NSDictionary *json = DateLyricsMusixmatchJSON(data);
-            double apiStatus = DateLyricsJSONDouble(DateLyricsMusixmatchFindJSONValue(json, @"status_code"), 0.0);
-            DateLyricsDebugLog(@"[Musixmatch] match response http=%ld api=%.0f bytes=%lu",
-                               (long)status, apiStatus, (unsigned long)data.length);
-            if ((status == 401 || apiStatus == 401) && !task.refreshedToken) {
+            NSInteger apiStatus = DateLyricsMusixmatchStatus(json, nil), matchStatus = DateLyricsMusixmatchStatus(json, @"matcher.track.get");
+            DateLyricsDebugLog(@"[Musixmatch] match response http=%ld api=%ld match=%ld bytes=%lu",
+                               (long)status, (long)apiStatus, (long)matchStatus, (unsigned long)data.length);
+            if ((status == 401 || apiStatus == 401 || matchStatus == 401) && !task.refreshedToken) {
                 task.refreshedToken = YES;
                 DateLyricsDebugLog(@"[Musixmatch] token exhausted; refreshing once");
                 DateLyricsMusixmatchEnsureToken(task, YES);
                 return;
             }
+            DateLyricsNoteReply(task, !error && status == 200 && apiStatus == 200 && (matchStatus == 200 || matchStatus == 404));
             if (error || status < 200 || status >= 300 || !json) {
                 DateLyricsMusixmatchFinishTask(task,
                     error.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status]);
@@ -1241,9 +1418,17 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
 
             id matcher = DateLyricsMusixmatchFindJSONValue(json, @"matcher.track.get");
             NSDictionary *track = DateLyricsMusixmatchFindJSONValue(matcher, @"track");
-            if (![track isKindOfClass:NSDictionary.class] ||
-                !DateLyricsMusixmatchTrackIsTrusted(track, task) ||
-                DateLyricsJSONNumber(track[@"instrumental"]).boolValue) {
+            NSNumber *wordLength = @(DateLyricsMusixmatchSyncLength(json, YES)), *lineLength = @(DateLyricsMusixmatchSyncLength(json, NO));
+            if ([track isKindOfClass:NSDictionary.class]) {
+                if (lineLength.doubleValue <= 0.0) lineLength = @(DateLyricsJSONDouble(track[@"track_length"], 0.0));
+                // the timing that fits best says whether this is the song.
+                NSMutableDictionary *timed = [track mutableCopy];
+                for (NSNumber *length in @[lineLength, wordLength])
+                    if (DateLyricsDurationDifference(length, task) < DateLyricsDurationDifference(timed[@"track_length"], task)) timed[@"track_length"] = length;
+                track = timed;
+            }
+            BOOL trusted = [track isKindOfClass:NSDictionary.class] && DateLyricsMusixmatchTrackIsTrusted(track, task);
+            if (!trusted || DateLyricsJSONNumber(track[@"instrumental"]).boolValue) {
                 // say which check failed, and what musixmatch actually returned, so a rejected
                 // match can be told apart from "musixmatch has nothing" in the log.
                 if (![track isKindOfClass:NSDictionary.class]) {
@@ -1254,20 +1439,30 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
                 } else {
                     DateLyricsDebugLog(@"[Musixmatch] reject request=%ld reason=untrusted-match duration=%.0f", (long)task.storeID, task.duration);
                 }
-                DateLyricsMusixmatchFinishTask(task, @"No trustworthy non-instrumental match");
+                if (trusted || !DateLyricsMusixmatchAskNextQuery(task))
+                    DateLyricsMusixmatchFinishTask(task, @"No trustworthy non-instrumental match");
                 return;
             }
-            task.matchedTrack = track;
-            task.relaxedMatch = !DateLyricsMetadataMatchesStrictly(track[@"track_name"], track[@"artist_name"], task);
+            task.relaxedMatch = !DateLyricsMetadataMatchesStrictly(track[@"track_name"], track[@"artist_name"], track[@"track_length"], task);
+            double linesOff = DateLyricsDurationDifference(lineLength, task), wordsOff = DateLyricsDurationDifference(wordLength, task);
+            task.otherLength = linesOff > 3.0;
             task.commontrackID = DateLyricsJSONTrackID(track[@"commontrack_id"]);
             id subtitleBody = DateLyricsMusixmatchFindJSONValue(json, @"subtitle_body");
-            task.subtitleBody = [subtitleBody isKindOfClass:NSString.class] ? subtitleBody : nil;
+            task.subtitleBody = [subtitleBody isKindOfClass:NSString.class] && (linesOff <= 6.0 || linesOff == DBL_MAX) ? subtitleBody : nil;
             BOOL hasRichsync = DateLyricsJSONNumber(track[@"has_richsync"]).boolValue;
             DateLyricsDebugLog(@"[Musixmatch] matched request=%ld richsync=%d subtitle=%d", (long)task.storeID, hasRichsync, task.subtitleBody.length > 0);
+            NSInteger wordStatus = DateLyricsMusixmatchStatus(json, @"track.richsync.get");
+            if (wordsOff > 3.0 && linesOff <= 3.0) DateLyricsMusixmatchPublishSubtitle(task); // lines that fit come before words that do not
+            if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
+            if (wordStatus == 200 && DateLyricsMusixmatchPublishRichsync(task, json)) {
+                DateLyricsMusixmatchFinishTask(task, nil);
+                return;
+            }
             DateLyricsMusixmatchPublishSubtitle(task);
             if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
             NSString *candidateID = [NSString stringWithFormat:@"%ld", (long)task.commontrackID];
-            if (hasRichsync && task.commontrackID > 0 && (!task.hasUsableLines || gDateLyricsWordHighlighting) &&
+            // without words for this length there may be some for one close to it.
+            if (hasRichsync && wordStatus != 200 && task.commontrackID > 0 && (!task.hasUsableLines || gDateLyricsWordHighlighting) &&
                 ![task.attemptedCandidates containsObject:candidateID]) {
                 [task.attemptedCandidates addObject:candidateID];
                 DateLyricsMusixmatchFetchRichsync(task);

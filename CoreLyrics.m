@@ -1,3 +1,4 @@
+#import <Network/Network.h>
 #import "CoreLyrics.h"
 #import "LyricsPreferences.h"
 #import "ProviderModels.h"
@@ -13,9 +14,11 @@
 #import <ctype.h>
 #import <float.h>
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <sys/resource.h>
+#import <sys/xattr.h>
 
 #define DateLyricsMusixmatchTask DLCoreProviderTask
 #define DateLyricsTimedLine DLCoreLine
@@ -26,7 +29,7 @@
 @property (nonatomic, copy) NSArray<NSDictionary *> *lines;
 @property (nonatomic, copy) NSString *provider;
 @property (nonatomic) BOOL hasWordTiming;
-@property (nonatomic) BOOL relaxedMatch;
+@property (nonatomic) BOOL relaxedMatch, otherLength;
 @property (nonatomic) BOOL savedOffline;
 @end
 @interface DLLyricsSubscription ()
@@ -50,6 +53,9 @@
 @property (nonatomic, strong) NSMutableSet<NSString *> *retryProviders;
 @property (nonatomic) NSUInteger hedgeGeneration;
 @property (nonatomic) BOOL hadTransportFailure;
+@property (nonatomic) BOOL wasOffline;
+@property (nonatomic) NSUInteger timeouts;
+@property (nonatomic, strong) NSMutableSet<NSString *> *answered;
 @property (nonatomic, copy) NSString *failureReason;
 @property (nonatomic, strong) DLLyricsResult *result;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, DLLyricsUpdate> *subscribers;
@@ -75,14 +81,48 @@ static BOOL gPerformanceLogging;
 static BOOL gDateLyricsMusixmatchEnabled = YES, gDateLyricsWordHighlighting = YES;
 static BOOL gDateLyricsRelaxedMatching;
 static NSInteger gDateLyricsRequestTimeout = DateLyricsDefaultRequestTimeout;
+// failed lookups stay failed until the user moves to another track and back.
+static const NSTimeInterval kDLCStickyFailure = 1.0e12;
+// a service that is down for longer than this is not worth keeping a lookup open for.
+static const NSTimeInterval kDLCLongestRetryWait = 8;
+// read and written on glyricsqueue; only the path monitor decides it, never a single failed request.
+static BOOL gDLCOnline = YES, gDLCLowData;
+static BOOL DLCErrorIsOffline(NSError *error) {
+    if (![error.domain isEqualToString:NSURLErrorDomain]) return NO;
+    return error.code == NSURLErrorNotConnectedToInternet || error.code == NSURLErrorDataNotAllowed ||
+           error.code == NSURLErrorInternationalRoamingOff || error.code == NSURLErrorCallIsActive;
+}
+// clients in this process ask again for a song that ended offline.
+static void DLCSetOnline(BOOL online) {
+    BOOL returned = online && !gDLCOnline;
+    gDLCOnline = online;
+    if (returned) dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:@"com.shalamand3r.corelyrics/ConnectionReturned" object:nil];
+    });
+}
+static void DLCStartReachability(void) {
+#ifndef CORELYRICS_TESTING
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static nw_path_monitor_t monitor;
+        monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(monitor, gLyricsQueue);
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+            gDLCLowData = nw_path_is_constrained(path);
+            DLCSetOnline(nw_path_get_status(path) != nw_path_status_unsatisfied);
+        });
+        nw_path_monitor_start(monitor);
+    });
+#endif
+}
 static NSArray<NSString *> *gDateLyricsProviderOrder;
 static NSDictionary *gSavedProviderPreferences;
 
 static NSString *DLCCacheRoot(void);
 static NSData *DLCReadTokenCache(void);
 static void DLCLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
-static void DLCPerformance(NSString *event, DLCoreLookup *lookup);
 static void DLCPruneCache(void);
+static void DLCPruneCacheHourly(void);
 static BOOL DLCPublishLines(NSInteger lookupID, NSArray<DLCoreLine *> *lines, BOOL relaxed);
 static void DLCFinishTask(DLCoreProviderTask *task, NSString *reason);
 static void DLCCompleteLookup(DLCoreLookup *lookup, NSString *reason);
@@ -123,6 +163,15 @@ static NSArray *DateLyricsActiveProviders(void) { return gDateLyricsMusixmatchEn
 @end
 
 static NSString *DLCXMLText(NSString *text) {
+    // nearly every word has nothing to clean or escape.
+    static NSCharacterSet *special;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableCharacterSet *set = [NSMutableCharacterSet characterSetWithCharactersInString:@"&<>\"'"];
+        [set addCharactersInRange:NSMakeRange(0, 0x20)]; [set addCharactersInRange:NSMakeRange(0xfffe, 2)];
+        special = [set copy];
+    });
+    if (text && [text rangeOfCharacterFromSet:special].location == NSNotFound) return text;
     NSMutableString *safe = [NSMutableString stringWithCapacity:text.length];
     for (NSUInteger index = 0; index < text.length; index++) {
         unichar character = [text characterAtIndex:index];
@@ -134,6 +183,135 @@ static NSString *DLCXMLText(NSString *text) {
         text = [text stringByReplacingOccurrencesOfString:pair[0] withString:pair[1]];
     return text ?: @"";
 }
+// a bracket can be all that stands between two words. whether a space takes the place of the ones in `range`:
+// not before a comma, after a hyphen, or inside one word, as in "(be)cause" and "runnin(g)".
+static BOOL DateLyricsBracketLeavesSpace(NSString *text, NSRange range) {
+    if (!range.location || NSMaxRange(range) >= text.length) return NO;
+    NSCharacterSet *letters = NSCharacterSet.alphanumericCharacterSet, *blank = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSCharacterSet *opens = [NSCharacterSet characterSetWithCharactersInString:@"([\uFF08\uFF3B"], *quotes = [NSCharacterSet characterSetWithCharactersInString:@"'\"\u2018\u2019\u201C\u201D"];
+    unichar before = [text characterAtIndex:range.location - 1], after = [text characterAtIndex:NSMaxRange(range)];
+    BOOL opening = [opens characterIsMember:[text characterAtIndex:NSMaxRange(range) - 1]];
+    if ([blank characterIsMember:before] || [blank characterIsMember:after]) return NO;
+    if (![letters characterIsMember:after] && !(opening && ([quotes characterIsMember:after] || after == 0xBF || after == 0xA1))) return NO;
+    if ([@"-\u2010\u2011\u2013\u2014/\u201C\u2018\u00BF\u00A1" rangeOfString:[NSString stringWithCharacters:&before length:1]].length) return NO;
+    // a quote that opens belongs to the word after it.
+    if ([quotes characterIsMember:before] && (range.location < 2 || [blank characterIsMember:[text characterAtIndex:range.location - 2]])) return NO;
+    if (![letters characterIsMember:before] || ![letters characterIsMember:after]) return YES;
+    if (opening) {
+        NSUInteger close = NSMaxRange(range) + 1;
+        return !(range.length == 1 && close < text.length && [@")]\uFF09\uFF3D" rangeOfString:[text substringWithRange:NSMakeRange(close, 1)]].length &&
+                 (close + 1 == text.length || ![letters characterIsMember:[text characterAtIndex:close + 1]]));
+    }
+    NSUInteger open = range.location;
+    while (open && range.location - open < 3 && ![opens characterIsMember:[text characterAtIndex:open - 1]]) open--;
+    BOOL part = open && range.length == 1 && range.location - open < 3 && [NSCharacterSet.lowercaseLetterCharacterSet characterIsMember:after] &&
+        (open == 1 || [blank characterIsMember:[text characterAtIndex:open - 2]]);
+    return !part;
+}
+// what stands between two words of one voice once the other voice is out: one comma or the like stays
+// with the word before it, and quotes with nothing left between them go.
+static NSString *DLCJoin(NSMutableArray<NSDictionary *> *voice, NSString *gap) {
+    NSCharacterSet *blank = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *closing = @",.!?;:\u2026\u3001\u3002\uFF0C\uFF01\uFF1F\uFF1B\uFF1A", *quotes = @"\"'\u201C\u201D\u2018\u2019";
+    NSMutableString *signs = [NSMutableString string], *rest = [NSMutableString string];
+    BOOL over = NO;
+    for (NSUInteger i = 0; i < gap.length; i++) {
+        unichar c = [gap characterAtIndex:i];
+        NSString *sign = [gap substringWithRange:NSMakeRange(i, 1)];
+        if ([blank characterIsMember:c]) { over = signs.length > 0; continue; }
+        if ([closing containsString:sign]) { if (!over && !rest.length) [signs appendString:sign]; continue; }
+        if (rest.length && [quotes containsString:sign] && [quotes containsString:[rest substringFromIndex:rest.length - 1]]) [rest deleteCharactersInRange:NSMakeRange(rest.length - 1, 1)];
+        else if (![rest hasSuffix:sign]) [rest appendString:sign];
+    }
+    NSString *before = voice.lastObject[@"t"];
+    if (signs.length && before.length && ![closing containsString:[before substringFromIndex:before.length - 1]]) {
+        NSMutableDictionary *last = [voice.lastObject mutableCopy];
+        last[@"t"] = [before stringByAppendingString:signs];
+        voice[voice.count - 1] = last;
+    }
+    return rest;
+}
+
+// the words of a line as apple music takes them: the main voice and the background vocals apart, those without brackets.
+// everything in brackets is a background vocal, also when a service does not say so.
+static NSArray<NSArray<NSDictionary *> *> *DLCVoices(NSArray<NSDictionary *> *words) {
+    NSCharacterSet *blank = NSCharacterSet.whitespaceAndNewlineCharacterSet, *alphanumeric = NSCharacterSet.alphanumericCharacterSet;
+    NSString *closing = @",.!?;:\u2026\u3001\u3002\uFF0C\uFF01\uFF1F\uFF1B\uFF1A";
+    NSMutableString *source = [NSMutableString string];
+    NSMutableIndexSet *adlib = [NSMutableIndexSet indexSet];
+    for (NSDictionary *word in words) {
+        [source appendString:word[@"s"] ?: @""];
+        if ([DateLyricsJSONNumber(word[@"bg"]) boolValue]) [adlib addIndexesInRange:NSMakeRange(source.length, [word[@"t"] length])];
+        [source appendString:word[@"t"] ?: @""];
+    }
+    NSString *plain = source; // chinese, japanese and korean lyrics write brackets at full width
+    for (NSString *wide in @[@"\uFF08(", @"\uFF09)", @"\uFF3B[", @"\uFF3D]"]) plain = [plain stringByReplacingOccurrencesOfString:[wide substringToIndex:1] withString:[wide substringFromIndex:1]];
+    for (NSValue *range in DateLyricsBracketedRanges(plain, NO)) [adlib addIndexesInRange:range.rangeValue];
+    if (!adlib.count) return @[words, @[]];
+    // a word with letters outside of the brackets is the main voice's. what stands between two ad-libs is theirs.
+    NSMutableIndexSet *behind = [NSMutableIndexSet indexSet];
+    NSUInteger at = 0;
+    for (NSUInteger i = 0; i < words.count; i++) {
+        NSRange before = NSMakeRange(at, [words[i][@"s"] length]), letters = NSMakeRange(NSMaxRange(before), [words[i][@"t"] length]);
+        at = NSMaxRange(letters);
+        BOOL main = ![adlib intersectsIndexesInRange:letters];
+        for (NSUInteger k = letters.location; !main && k < at; k++) main = ![adlib containsIndex:k] && [alphanumeric characterIsMember:[source characterAtIndex:k]];
+        if (main) continue;
+        [behind addIndex:i];
+        if (i && [behind containsIndex:i - 1]) [adlib addIndexesInRange:before];
+    }
+    if (behind.count == words.count) [adlib addIndexesInRange:NSMakeRange(0, source.length)];
+    BOOL (^gone)(NSUInteger) = ^BOOL(NSUInteger i) { return [adlib containsIndex:i] && [@"()[]\uFF08\uFF09\uFF3B\uFF3D" rangeOfString:[source substringWithRange:NSMakeRange(i, 1)]].length > 0; };
+    NSString *(^kept)(NSUInteger) = ^NSString *(NSUInteger i) { // one letter, or what takes the place of a bracket
+        if (!gone(i)) return [source substringWithRange:NSMakeRange(i, 1)];
+        NSUInteger next = i + 1;
+        while (next < source.length && gone(next)) next++;
+        return i && !gone(i - 1) && DateLyricsBracketLeavesSpace(source, NSMakeRange(i, next - i)) ? @" " : @"";
+    };
+    NSArray<NSMutableArray<NSDictionary *> *> *voices = @[[NSMutableArray array], [NSMutableArray array]];
+    NSArray<NSMutableString *> *gaps = @[[NSMutableString string], [NSMutableString string]];
+    BOOL apart[2] = {NO, NO}; // the other voice came in between
+    at = 0;
+    for (NSUInteger i = 0; i < words.count; i++) {
+        NSUInteger mine = [behind containsIndex:i], start = at + [words[i][@"s"] length], end = start + [words[i][@"t"] length];
+        for (; at < start; at++) {
+            NSUInteger whose = [adlib containsIndex:at];
+            [gaps[whose] appendString:kept(at)];
+            [gaps[!whose] appendString:@" "]; apart[!whose] = YES;
+        }
+        NSMutableString *text = [NSMutableString string], *gap = gaps[mine];
+        for (; at < end; at++) [text appendString:kept(at)];
+        [gaps[!mine] appendString:@" "]; apart[!mine] = YES;
+        NSString *trimmed = [text stringByTrimmingCharactersInSet:blank];
+        if (!trimmed.length) { [gap appendString:text]; continue; }
+        if ([blank characterIsMember:[text characterAtIndex:0]]) [gap appendString:@" "];
+        NSMutableArray<NSDictionary *> *voice = voices[mine];
+        NSString *separator;
+        if (apart[mine]) {
+            NSString *rest = DLCJoin(voice, gap);
+            BOOL sign = !rest.length && [closing containsString:[trimmed substringToIndex:1]];
+            separator = !voice.count || sign ? rest : [@" " stringByAppendingString:rest];
+        } else {
+            NSString *signs = [gap stringByTrimmingCharactersInSet:blank];
+            separator = !voice.count ? signs : signs.length ? [gap copy] : gap.length ? @" " : @"";
+        }
+        NSMutableDictionary *copy = [words[i] mutableCopy];
+        copy[@"s"] = separator; copy[@"t"] = trimmed; copy[@"bg"] = @(mine > 0);
+        [voice addObject:copy];
+        [gap setString:[blank characterIsMember:[text characterAtIndex:text.length - 1]] ? @" " : @""];
+        apart[mine] = NO;
+    }
+    for (NSUInteger i = 0; i < 2; i++) {
+        if (!voices[i].count) continue;
+        NSString *signs = apart[i] ? DLCJoin(voices[i], gaps[i]) : [gaps[i] stringByTrimmingCharactersInSet:blank];
+        if (!signs.length) continue;
+        if ([@"-\u2013\u2014" containsString:[signs substringToIndex:1]] && [blank characterIsMember:[gaps[i] characterAtIndex:0]]) signs = [@" " stringByAppendingString:signs];
+        NSMutableDictionary *last = [voices[i].lastObject mutableCopy];
+        last[@"t"] = [last[@"t"] stringByAppendingString:signs];
+        voices[i][voices[i].count - 1] = last;
+    }
+    return voices;
+}
 @implementation DLLyricsResult
 - (NSData *)TTMLData {
     double duration = 0;
@@ -144,17 +322,20 @@ static NSString *DLCXMLText(NSString *text) {
         [xml appendFormat:@"<p begin=\"%.3f\" end=\"%.3f\" itunes:key=\"L%lu\" ttm:agent=\"v1\">", [line[@"begin"] doubleValue], [line[@"end"] doubleValue], (unsigned long)++index];
         NSArray *words = line[@"words"];
         if (!words.count) [xml appendString:DLCXMLText(line[@"text"])];
-        BOOL background = NO;
-        for (NSDictionary *word in words) {
-            BOOL nextBackground = [DateLyricsJSONNumber(word[@"bg"]) boolValue];
-            if (background != nextBackground) {
-                [xml appendString:background ? @"</span>" : @"<span ttm:role=\"x-bg\">"];
-                background = nextBackground;
+        NSArray<NSArray<NSDictionary *> *> *voices = words.count ? DLCVoices(words) : nil;
+        NSArray<NSDictionary *> *main = voices.firstObject, *background = voices.lastObject;
+        // the one that starts comes first, as in apple's own files.
+        BOOL ahead = main.count && background.count && [background.firstObject[@"b"] doubleValue] < [main.firstObject[@"b"] doubleValue];
+        for (NSArray<NSDictionary *> *voice in ahead ? @[background, main] : @[main ?: @[], background ?: @[]]) {
+            if (!voice.count) continue;
+            if (main.count && background.count && voice == (ahead ? main : background)) [xml appendString:@" "];
+            if (voice == background) [xml appendString:@"<span ttm:role=\"x-bg\">"];
+            for (NSDictionary *word in voice) {
+                [xml appendString:DLCXMLText(word[@"s"] ?: @"")];
+                [xml appendFormat:@"<span begin=\"%.3f\" end=\"%.3f\">%@</span>", [word[@"b"] doubleValue], [word[@"e"] doubleValue], DLCXMLText(word[@"t"])];
             }
-            [xml appendString:DLCXMLText(word[@"s"] ?: @"")];
-            [xml appendFormat:@"<span begin=\"%.3f\" end=\"%.3f\">%@</span>", [word[@"b"] doubleValue], [word[@"e"] doubleValue], DLCXMLText(word[@"t"])];
+            if (voice == background) [xml appendString:@"</span>"];
         }
-        if (background) [xml appendString:@"</span>"];
         [xml appendString:@"</p>"];
     }
     [xml appendString:@"</div></body></tt>"];
@@ -176,9 +357,14 @@ static NSString *DLCCacheRoot(void) {
     NSCAssert(test.length, @"Test cache directory is required");
     return test;
 #else
-    NSString *music = DLCMusicCacheDirectory(NSClassFromString(@"LSApplicationProxy"));
-    NSString *library = music.length ? music.stringByDeletingLastPathComponent : NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
-    return [library stringByAppendingPathComponent:@"CoreLyrics"];
+    // music's folder moves only when music is reinstalled, so ask again only when it is gone.
+    static NSString *library;
+    @synchronized (DLLyricsEngine.class) {
+        if (library && access(library.fileSystemRepresentation, F_OK) == 0) return [library stringByAppendingPathComponent:@"CoreLyrics"];
+        NSString *music = DLCMusicCacheDirectory(NSClassFromString(@"LSApplicationProxy"));
+        if (music.length) library = music.stringByDeletingLastPathComponent;
+        return music ?: DLCLocalCacheDirectory();
+    }
 #endif
 }
 static NSString *DLCCachePath(DLLyricsTrack *track) { return [DLCCacheRoot() stringByAppendingPathComponent:[track.cacheKey stringByAppendingString:@".json"]]; }
@@ -234,6 +420,9 @@ static NSArray *DLCValidatedLines(id raw) {
             NSString *fragment = DateLyricsJSONString(word[@"t"]), *separator = DateLyricsJSONString(word[@"s"]) ?: @"";
             double b = DateLyricsJSONDouble(word[@"b"], -1), e = DateLyricsJSONDouble(word[@"e"], -1);
             if (!fragment.length || b < begin || e <= b || e > end) return nil;
+            // Reject an impossible reconstruction before allocating oversized intermediate text.
+            NSUInteger remaining = text.length - assembled.length;
+            if (separator.length > remaining || fragment.length > remaining - separator.length) return nil;
             [assembled appendString:separator]; [assembled appendString:fragment];
             [words addObject:@{@"b":@(b), @"e":@(e), @"t":fragment, @"s":separator, @"bg":@([DateLyricsJSONNumber(word[@"bg"]) boolValue])}];
         }
@@ -245,27 +434,79 @@ static NSArray *DLCValidatedLines(id raw) {
     }
     return lines;
 }
-static DLLyricsResult *DLCReadCache(DLLyricsTrack *track) {
+// a cache entry holds the lyrics, if any, and what each service last said about the song.
+static NSDictionary *DLCReadEntry(DLLyricsTrack *track) {
     NSString *path = DLCCachePath(track);
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     if (![attributes.fileType isEqualToString:NSFileTypeRegular] || attributes.fileSize > 4 * 1024 * 1024) return nil;
     NSData *data = [NSData dataWithContentsOfFile:path];
     NSDictionary *json = data ? DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]) : nil;
-    if (![DateLyricsJSONString(json[@"key"]) isEqualToString:track.cacheKey] || ![json[@"schema"] isEqual:@1]) return nil;
+    return [DateLyricsJSONString(json[@"key"]) isEqualToString:track.cacheKey] && [json[@"schema"] isEqual:@1] ? json : nil;
+}
+static DLLyricsResult *DLCEntryResult(NSDictionary *json) {
     NSArray *lines = DLCValidatedLines(json[@"lines"]);
     if (!lines.count || (!gDateLyricsRelaxedMatching && [DateLyricsJSONNumber(json[@"relaxed"]) boolValue])) return nil;
     DLLyricsResult *result = [DLLyricsResult new]; result.lines = lines;
     result.provider = DateLyricsJSONString(json[@"provider"]) ?: @"";
     result.relaxedMatch = [DateLyricsJSONNumber(json[@"relaxed"]) boolValue];
     result.savedOffline = [DateLyricsJSONNumber(json[@"saved"]) boolValue];
+    result.otherLength = [DateLyricsJSONNumber(json[@"otherLength"]) boolValue];
     for (NSDictionary *line in lines) result.hasWordTiming |= [line[@"words"] count] > 0;
     return result;
+}
+// a copy of another length is better than nothing, but not better than apple's own lines.
+static DLLyricsResult *DLCUsableResult(DLLyricsTrack *track, NSDictionary *entry) {
+    DLLyricsResult *result = DLCEntryResult(entry);
+    return result.otherLength && track.hasNativeLineTiming ? nil : result;
+}
+static DLLyricsResult *DLCReadCache(DLLyricsTrack *track) { return DLCUsableResult(track, DLCReadEntry(track)); }
+// raise the number when matching improves, so songs that were refused before are looked up again.
+static NSString *DLCSearchMode(void) { return gDateLyricsRelaxedMatching ? @"relaxed-2" : @"strict-2"; }
+static NSDictionary *DLCSearchedServices(NSDictionary *entry) {
+    NSDictionary *searched = DateLyricsJSONDictionary(entry[@"searched"]);
+    return [DateLyricsJSONString(searched[@"mode"]) isEqualToString:DLCSearchMode()] ? DateLyricsJSONDictionary(searched[@"services"]) : nil;
+}
+static BOOL DLCAnsweredRecently(NSDictionary *services, NSString *provider) {
+    NSArray *answer = DateLyricsJSONArray(services[provider]);
+    if (answer.count != 2) return NO;
+    double age = NSDate.date.timeIntervalSince1970 - DateLyricsJSONDouble(answer[0], 0);
+    return age >= 0 && age < DateLyricsJSONDouble(answer[1], 0);
+}
+// a search on top of apple's lines is stricter, so its answers say nothing about a full search.
+static NSString *DLCWordsOnlyKey(NSString *name) { return [name stringByAppendingString:@"/words"]; }
+// the user's own musixmatch account may be shown more, so its answers are kept apart.
+static NSString *DLCAnswerKey(NSString *provider) {
+    return [provider isEqualToString:@"musixmatch"] && gDateLyricsMusixmatchCustomUserToken.length ? @"musixmatch/own" : provider;
+}
+static NSString *DLCMissKey(DLLyricsTrack *track) { return track.hasNativeLineTiming ? DLCWordsOnlyKey(track.cacheKey) : track.cacheKey; }
+static BOOL DLCFailedAlready(DLLyricsTrack *track) {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    return [gRetryAfter[track.cacheKey] doubleValue] > now || [gRetryAfter[DLCMissKey(track)] doubleValue] > now;
+}
+// the services that could still improve what is known about a song.
+static NSArray<NSString *> *DLCProvidersToAsk(DLLyricsTrack *track, DLLyricsResult *cached, NSDictionary *services) {
+    BOOL wordsOnly = cached || track.hasNativeLineTiming;
+    NSMutableArray *providers = [NSMutableArray array];
+    // words must come from a copy of the same length. without a length nothing could be accepted.
+    if (wordsOnly && track.duration <= 0) return providers;
+    for (NSString *provider in DateLyricsActiveProviders()) {
+        // once there are lines only word timing is left to find, and low data mode does without it.
+        if (wordsOnly && (gDLCLowData || !DateLyricsProviderHasWordTiming(provider))) continue;
+        NSString *key = DLCAnswerKey(provider);
+        if (DLCAnsweredRecently(services, key) || (wordsOnly && DLCAnsweredRecently(services, DLCWordsOnlyKey(key)))) continue;
+        [providers addObject:provider];
+    }
+    return providers;
 }
 static int DLCLockCache(NSString *root) {
     if (![NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil]) return -1;
     int lock = open([root stringByAppendingPathComponent:@".write-lock"].fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock < 0) return -1;
-    if (flock(lock, LOCK_EX) != 0) { close(lock); return -1; }
+    // ios can freeze the other app while it holds the lock, so never wait for it without a limit.
+    for (NSUInteger attempt = 0; flock(lock, LOCK_EX | LOCK_NB) != 0; attempt++) {
+        if (attempt >= 20 || (errno != EWOULDBLOCK && errno != EINTR)) { close(lock); return -1; }
+        usleep(25000);
+    }
     return lock;
 }
 static void DLCUnlockCache(int lock) { flock(lock, LOCK_UN); close(lock); }
@@ -275,23 +516,72 @@ static NSString *DLCCacheEpoch(void) {
 static void DLCAdvanceCacheEpoch(void) {
     [NSUUID.UUID.UUIDString writeToFile:[DLCCacheRoot() stringByAppendingPathComponent:@".fetch-generation"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
+// saved lyrics also carry a file attribute, so cleaning up does not have to open every file.
+static const char *const kDLCSavedAttribute = "com.shalamand3r.corelyrics.saved";
+static void DLCMarkSaved(NSString *path, BOOL saved) {
+    if (saved) setxattr(path.fileSystemRepresentation, kDLCSavedAttribute, "1", 1, 0, 0);
+    else removexattr(path.fileSystemRepresentation, kDLCSavedAttribute, 0);
+}
+static BOOL DLCFileIsSaved(NSString *path) {
+    if (getxattr(path.fileSystemRepresentation, kDLCSavedAttribute, NULL, 0, 0, 0) > 0) return YES;
+    @autoreleasepool {
+        NSDictionary *json = DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] ?: NSData.data options:0 error:nil]);
+        if (![DateLyricsJSONNumber(json[@"saved"]) boolValue]) return NO;
+    }
+    DLCMarkSaved(path, YES);
+    return YES;
+}
+static BOOL DLCWriteEntry(DLLyricsTrack *track, NSDictionary *json) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
+    NSString *path = DLCCachePath(track);
+    if (data.length > 4 * 1024 * 1024 || ![data writeToFile:path options:NSDataWritingAtomic error:nil]) return NO;
+    DLCMarkSaved(path, [DateLyricsJSONNumber(json[@"saved"]) boolValue]);
+    return YES;
+}
+static NSMutableDictionary *DLCEntryForResult(DLLyricsTrack *track, DLLyricsResult *result) {
+    return [@{@"schema":@1, @"key":track.cacheKey, @"title":track.title, @"artist":track.artist,
+        @"duration":@(track.duration), @"provider":result.provider ?: @"", @"relaxed":@(result.relaxedMatch),
+        @"saved":@(result.savedOffline), @"otherLength":@(result.otherLength), @"lines":result.lines ?: @[]} mutableCopy];
+}
 static BOOL DLCWriteCacheForEpoch(DLLyricsTrack *track, DLLyricsResult *result, BOOL preserveSaved, NSString *epoch) {
     int lock = DLCLockCache(DLCCacheRoot());
     if (lock < 0) return NO;
     if (epoch && ![epoch isEqual:DLCCacheEpoch()]) { DLCUnlockCache(lock); return NO; }
-    DLLyricsResult *existing = DLCReadCache(track);
+    NSDictionary *entry = DLCReadEntry(track);
+    DLLyricsResult *existing = DLCEntryResult(entry);
     if (preserveSaved && existing.savedOffline) result.savedOffline = YES;
     if (existing.hasWordTiming && !result.hasWordTiming) {
         result.lines = existing.lines; result.provider = existing.provider;
-        result.hasWordTiming = YES; result.relaxedMatch = existing.relaxedMatch;
+        result.hasWordTiming = YES; result.relaxedMatch = existing.relaxedMatch; result.otherLength = existing.otherLength;
     }
-    NSDictionary *json = @{@"schema":@1, @"key":track.cacheKey, @"title":track.title, @"artist":track.artist,
-        @"duration":@(track.duration), @"provider":result.provider, @"relaxed":@(result.relaxedMatch),
-        @"saved":@(result.savedOffline), @"lines":result.lines};
-    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
-    BOOL written = data.length <= 4 * 1024 * 1024 && [data writeToFile:DLCCachePath(track) options:NSDataWritingAtomic error:nil];
+    NSMutableDictionary *json = DLCEntryForResult(track, result);
+    if (!result.hasWordTiming) json[@"searched"] = DateLyricsJSONDictionary(entry[@"searched"]);
+    BOOL written = DLCWriteEntry(track, json);
     DLCUnlockCache(lock);
     return written;
+}
+// a service that had nothing better is left alone for a day, then for longer each time, up to two weeks.
+static void DLCRecordAnswers(DLCoreLookup *lookup) {
+    if (!lookup.answered.count || lookup.result.hasWordTiming) return;
+    int lock = DLCLockCache(DLCCacheRoot());
+    if (lock < 0) return;
+    if (!lookup.cacheEpoch || [lookup.cacheEpoch isEqual:DLCCacheEpoch()]) {
+        DLLyricsTrack *track = lookup.track;
+        NSDictionary *entry = DLCReadEntry(track);
+        // if saving the lines failed earlier, try once more. never remember "nothing found" instead of them.
+        BOOL unsaved = lookup.result && !DLCEntryResult(entry);
+        NSMutableDictionary *json = unsaved ? DLCEntryForResult(track, lookup.result) : [entry mutableCopy] ?: DLCEntryForResult(track, nil);
+        NSMutableDictionary *services = [DLCSearchedServices(entry) mutableCopy] ?: [NSMutableDictionary dictionary];
+        for (NSString *provider in lookup.answered) {
+            NSString *key = track.hasNativeLineTiming ? DLCWordsOnlyKey(DLCAnswerKey(provider)) : DLCAnswerKey(provider);
+            double last = DateLyricsJSONDouble(DateLyricsJSONArray(services[key]).lastObject, 0);
+            services[key] = @[@(floor(NSDate.date.timeIntervalSince1970)), @(last > 0 ? MIN(last * 2, 14 * 86400.0) : 86400.0)];
+        }
+        json[@"searched"] = @{@"mode":DLCSearchMode(), @"services":services};
+        DLCWriteEntry(track, json);
+    }
+    DLCUnlockCache(lock);
+    DLCPruneCacheHourly();
 }
 static BOOL DLCWriteCache(DLLyricsTrack *track, DLLyricsResult *result, BOOL preserveSaved) {
     return DLCWriteCacheForEpoch(track, result, preserveSaved, nil);
@@ -300,6 +590,17 @@ static void DLCNotify(DLCoreLookup *lookup, BOOL finished, NSError *error) {
     DLLyricsResult *result = lookup.result;
     for (DLLyricsUpdate update in lookup.subscribers.allValues)
         dispatch_async(dispatch_get_main_queue(), ^{ update(result, finished, error); });
+}
+// All miss publication paths share expiry cleanup and a fixed memory bound.
+static void DLCRecordMiss(NSString *key) {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    for (NSString *entry in gRetryAfter.allKeys)
+        if ([gRetryAfter[entry] doubleValue] <= now) [gRetryAfter removeObjectForKey:entry];
+    if (!gRetryAfter[key] && gRetryAfter.count >= 256) {
+        NSString *oldest = [gRetryAfter keysSortedByValueUsingSelector:@selector(compare:)].firstObject;
+        [gRetryAfter removeObjectForKey:oldest];
+    }
+    gRetryAfter[key] = @(kDLCStickyFailure);
 }
 #include "SharedLookup.inc"
 static BOOL DLCPublishLines(NSInteger lookupID, NSArray<DLCoreLine *> *lines, BOOL relaxed) {
@@ -318,9 +619,11 @@ static BOOL DLCPublishLines(NSInteger lookupID, NSArray<DLCoreLine *> *lines, BO
     NSArray *valid = DLCValidatedLines(serialized);
     if (!valid.count) return NO;
     DLLyricsResult *result = [DLLyricsResult new]; result.lines = valid; result.provider = lookup.tasks[@(lookupID)].provider ?: @"";
-    result.relaxedMatch = relaxed; result.savedOffline = lookup.result.savedOffline;
+    result.relaxedMatch = relaxed; result.otherLength = lookup.tasks[@(lookupID)].otherLength; result.savedOffline = lookup.result.savedOffline;
     for (NSDictionary *line in valid) result.hasWordTiming |= [line[@"words"] count] > 0;
     if (lookup.result.hasWordTiming || (lookup.result && !result.hasWordTiming)) return NO;
+    // words from a longer or shorter recording must not replace lines that fit.
+    if (lookup.result && !lookup.result.otherLength && result.otherLength) return NO;
     lookup.result = result;
     lookup.hasPublishedLines = YES;
     DLCPerformance(result.hasWordTiming ? @"word-upgrade" : @"first-lines", lookup);
@@ -337,16 +640,13 @@ static BOOL DLCPublishLines(NSInteger lookupID, NSArray<DLCoreLine *> *lines, BO
     }
     DLCProviderHealthy(result.provider);
     if (result.hasWordTiming) DLCCompleteLookup(lookup, nil);
-    static NSTimeInterval nextPrune;
-    if (NSDate.date.timeIntervalSince1970 >= nextPrune) {
-        nextPrune = NSDate.date.timeIntervalSince1970 + 3600;
-        DLCPruneCache();
-    }
+    DLCPruneCacheHourly();
     if (!result.hasWordTiming) {
+        lookup.expandedWindow = NO; // the head start for words begins now, however long the lines took
         DLCArmHedge(lookup);
         // another line-only response cannot improve the result already on screen.
         for (DLCoreProviderTask *task in [lookup.tasks.allValues copy]) {
-            if (DateLyricsProviderHasWordTiming(task.provider)) continue;
+            if (!gDLCLowData && DateLyricsProviderHasWordTiming(task.provider)) continue;
             DateLyricsCancelProviderLookup(task.storeID);
             [lookup.tasks removeObjectForKey:@(task.storeID)];
             [gLookupIDs removeObjectForKey:@(task.storeID)];
@@ -366,7 +666,7 @@ static void DLCCancelLookup(DLCoreLookup *lookup) {
     [gLookups removeObjectForKey:lookup.track.cacheKey];
 }
 static BOOL DLCScheduleRetry(DLCoreLookup *lookup) {
-    if (lookup.retryRound >= 2 || !lookup.retryProviders.count || lookup.result.hasWordTiming || !DLCSharedHasConsumers(lookup)) return NO;
+    if (lookup.retryRound >= 1 || !gDLCOnline || lookup.wasOffline || !lookup.retryProviders.count || lookup.result.hasWordTiming || !DLCSharedHasConsumers(lookup)) return NO;
     NSMutableArray<NSString *> *providers = [NSMutableArray array];
     NSTimeInterval now = CACurrentMediaTime(), earliest = DBL_MAX;
     for (NSString *provider in lookup.providers) {
@@ -377,7 +677,9 @@ static BOOL DLCScheduleRetry(DLCoreLookup *lookup) {
         earliest = MIN(earliest, MAX(now, health.retryAt));
     }
     if (!providers.count) return NO;
-    NSTimeInterval delay = MAX(lookup.retryRound ? 8 : 2, earliest - now);
+    NSTimeInterval delay = MAX(2, earliest - now);
+    // a service that is down for longer gets its chance with the next play instead of holding this lookup open.
+    if (delay > kDLCLongestRetryWait) return NO;
     lookup.waitingForRetry = YES;
     ++lookup.retryRound; ++lookup.hedgeGeneration;
     lookup.providers = providers; lookup.nextProvider = 0;
@@ -385,9 +687,10 @@ static BOOL DLCScheduleRetry(DLCoreLookup *lookup) {
     DateLyricsDebugLog(@"[Lookup:RETRY] scheduled round=%lu providers=%lu delay=%.1fs", (unsigned long)lookup.retryRound, (unsigned long)providers.count, delay);
     DLCPerformance(@"retry-scheduled", lookup);
     __weak DLCoreLookup *weakLookup = lookup;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(delay, 86400.0) * NSEC_PER_SEC)), gLyricsQueue, ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), gLyricsQueue, ^{
         DLCoreLookup *active = weakLookup;
-        if (!active || gLookups[active.track.cacheKey] != active || !DLCSharedHasConsumers(active)) return;
+        if (!active || gLookups[active.track.cacheKey] != active) return;
+        if (!DLCSharedHasConsumers(active)) { DLCCancelLookup(active); return; }
         active.waitingForRetry = NO; active.expandedWindow = NO;
         DLLyricsResult *cached = DLCReadCache(active.track);
         if (cached && (cached.hasWordTiming || !active.result)) {
@@ -402,13 +705,12 @@ static BOOL DLCScheduleRetry(DLCoreLookup *lookup) {
 }
 static void DLCCompleteLookup(DLCoreLookup *lookup, NSString *reason) {
     if (!lookup || gLookups[lookup.track.cacheKey] != lookup) return;
+    if (!lookup.result && !gDLCOnline) lookup.wasOffline = YES;
     if (lookup.waitingForRetry || DLCScheduleRetry(lookup)) return;
+    DLCRecordAnswers(lookup);
     DLCSharedPublish(lookup, YES, reason);
-    if (reason.length && !lookup.result) {
-        if (lookup.hadTransportFailure) [gRetryAfter removeObjectForKey:lookup.track.cacheKey];
-        else gRetryAfter[lookup.track.cacheKey] = @(NSDate.date.timeIntervalSince1970 + 900);
-    }
-    NSError *error = reason.length && !lookup.result ? [NSError errorWithDomain:@"CoreLyrics" code:1 userInfo:@{NSLocalizedDescriptionKey:reason}] : nil;
+    if (reason.length && !lookup.result && !lookup.wasOffline) DLCRecordMiss(DLCMissKey(lookup.track));
+    NSError *error = reason.length && !lookup.result ? [NSError errorWithDomain:@"CoreLyrics" code:lookup.wasOffline ? 4 : 1 userInfo:@{NSLocalizedDescriptionKey:reason}] : nil;
     DLCPerformance(error ? @"finished-no-result" : @"finished", lookup);
     DateLyricsDebugLog(@"[Lookup:FINISH] result=%d transportFailure=%d", lookup.result != nil, lookup.hadTransportFailure);
     DLCNotify(lookup, YES, error);
@@ -432,15 +734,24 @@ static void DLCFillProviders(DLCoreLookup *lookup) {
     if (gLookups[lookup.track.cacheKey] != lookup || lookup.waitingForRetry || DLCSharedIsFollower(lookup)) return;
     // keep existing word requests, but give their fast upgrade a head start before adding more.
     NSUInteger limit = lookup.expandedWindow ? 3 : (lookup.hasPublishedLines ? 1 : 2);
+    // a service that times out may be blocked or down, or the connection may be dead. wait for the
+    // others already asked, then ask the rest. only when all of them stay silent is it the connection.
+    BOOL silent = lookup.timeouts && !lookup.answered.count && !lookup.result;
+    if (silent && lookup.tasks.count) return;
+    if (lookup.wasOffline) {
+        lookup.nextProvider = lookup.providers.count;
+        [lookup.retryProviders removeAllObjects];
+    }
+    BOOL native = lookup.track.hasNativeLineTiming;
     while (lookup.tasks.count < limit && lookup.nextProvider < lookup.providers.count) {
         NSString *provider = lookup.providers[lookup.nextProvider++];
-        if (lookup.result.lines.count && !DateLyricsProviderHasWordTiming(provider)) continue;
+        if ((lookup.result.lines.count || native) && (gDLCLowData || lookup.track.duration <= 0 || !DateLyricsProviderHasWordTiming(provider))) continue;
         DLCoreProviderTask *task = [DLCoreProviderTask new]; task.storeID = ++gNextLookupID;
         task.title = lookup.track.title; task.artist = lookup.track.artist; task.album = lookup.track.album;
         task.duration = lookup.track.duration;
-        // each consumer decides whether external lines improve its own apple result.
-        task.appleTier = DateLyricsSyncTierNone;
-        task.hasUsableLines = lookup.result.lines.count > 0; task.hasWordTiming = lookup.result.hasWordTiming;
+        // apple's own line timing only leaves room for words, and those must come from the same recording.
+        task.appleTier = native ? DateLyricsSyncTierLine : DateLyricsSyncTierNone;
+        task.hasUsableLines = lookup.result.lines.count > 0 || native; task.hasWordTiming = lookup.result.hasWordTiming;
         task.musixmatchGeneration = gDateLyricsMusixmatchGeneration; task.taskID = NSUUID.UUID.UUIDString;
         task.provider = provider;
         if (!DLCProviderAcquire(provider, task.taskID)) {
@@ -454,16 +765,21 @@ static void DLCFillProviders(DLCoreLookup *lookup) {
         DateLyricsStartProvider(task);
         if (gLookups[lookup.track.cacheKey] != lookup) return;
     }
-    if (!lookup.tasks.count)
-        DLCCompleteLookup(lookup, lookup.result ? nil : (lookup.failureReason ?: @"All lyric providers exhausted"));
+    if (lookup.tasks.count) return;
+    if (silent && lookup.timeouts >= 2 && !lookup.retryProviders.count) lookup.wasOffline = YES;
+    DLCCompleteLookup(lookup, lookup.result ? nil : (lookup.failureReason ?: @"All lyric providers exhausted"));
 }
 static void DLCFinishTask(DLCoreProviderTask *task, NSString *reason) {
     if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
     DLCoreLookup *lookup = gLookupIDs[@(task.storeID)];
     DateLyricsDebugLog(@"[Provider:FINISH] request=%ld provider=%@ failed=%d transportFailure=%d", (long)task.storeID, task.provider, reason.length > 0, task.hadTransportFailure);
     lookup.hadTransportFailure |= task.hadTransportFailure;
-    if (task.hadTransportFailure) [lookup.retryProviders addObject:task.provider];
-    if (!task.hadTransportFailure) DLCProviderHealthy(task.provider);
+    lookup.wasOffline |= task.wasOffline;
+    if (task.answered && !task.unclear && !task.hadTransportFailure && !task.wasOffline) [lookup.answered addObject:task.provider];
+    // asking again right after a timeout only repeats the wait.
+    if (task.timedOut) ++lookup.timeouts;
+    else if (task.hadTransportFailure) [lookup.retryProviders addObject:task.provider];
+    if (!task.hadTransportFailure && !task.wasOffline) DLCProviderHealthy(task.provider);
     if (reason.length) lookup.failureReason = reason;
     DateLyricsCancelProviderLookup(task.storeID);
     [lookup.tasks removeObjectForKey:@(task.storeID)]; [gLookupIDs removeObjectForKey:@(task.storeID)];
@@ -510,6 +826,18 @@ static BOOL DLCCacheFilename(NSString *name) {
     if (name.length != 69 || ![name hasSuffix:@".json"]) return NO;
     return [[name substringToIndex:64] rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"].invertedSet].location == NSNotFound;
 }
+static const NSUInteger kDLCMaximumLyrics = 500, kDLCMaximumEmptyEntries = 1000;
+// the lock is held while every file is looked at, so do it the quick way.
+static BOOL DLCCacheFile(NSString *path, struct stat *info) {
+    return lstat(path.fileSystemRepresentation, info) == 0 && S_ISREG(info->st_mode) && info->st_size <= 4 * 1024 * 1024;
+}
+static void DLCPruneCacheHourly(void) {
+    static NSTimeInterval next;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now < next) return;
+    next = now + 3600;
+    DLCPruneCache();
+}
 static void DLCPruneCache(void) {
     NSString *root = DLCCacheRoot(); NSMutableArray *files = [NSMutableArray array];
     int lock = DLCLockCache(root);
@@ -517,14 +845,18 @@ static void DLCPruneCache(void) {
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
         if (!DLCCacheFilename(name)) continue;
         NSString *path = [root stringByAppendingPathComponent:name];
-        NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-        if (![attributes.fileType isEqual:NSFileTypeRegular] || attributes.fileSize > 4 * 1024 * 1024) continue;
-        NSDictionary *json = DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] ?: NSData.data options:0 error:nil]);
-        if ([DateLyricsJSONNumber(json[@"saved"]) boolValue]) continue;
-        [files addObject:@{@"path":path, @"date":attributes[NSFileModificationDate] ?: NSDate.distantPast}];
+        struct stat info;
+        if (!DLCCacheFile(path, &info)) continue;
+        [files addObject:@{@"path":path, @"date":@(info.st_mtimespec.tv_sec + info.st_mtimespec.tv_nsec / 1e9), @"size":@(info.st_size)}];
     }
     [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[@"date"] compare:a[@"date"]]; }];
-    for (NSUInteger index = 100; index < files.count; index++) [NSFileManager.defaultManager removeItemAtPath:files[index][@"path"] error:nil];
+    // entries without lyrics are a few hundred bytes, so they have a limit of their own.
+    NSUInteger lyrics = 0, empty = 0;
+    for (NSDictionary *file in files) {
+        BOOL small = [file[@"size"] unsignedLongLongValue] < 1024;
+        if (small ? ++empty <= kDLCMaximumEmptyEntries : ++lyrics <= kDLCMaximumLyrics) continue;
+        if (!DLCFileIsSaved(file[@"path"])) [NSFileManager.defaultManager removeItemAtPath:file[@"path"] error:nil];
+    }
     DLCUnlockCache(lock);
 }
 static void DLCInvalidateLookups(void) {
@@ -541,12 +873,9 @@ static void DLCClearCacheFiles(NSString *root, BOOL keepSaved) {
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
         if (!DLCCacheFilename(name)) continue;
         NSString *path = [root stringByAppendingPathComponent:name];
-        NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-        if (![attributes.fileType isEqual:NSFileTypeRegular] || attributes.fileSize > 4 * 1024 * 1024) continue;
-        if (keepSaved) {
-            NSDictionary *json = DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] ?: NSData.data options:0 error:nil]);
-            if ([DateLyricsJSONNumber(json[@"saved"]) boolValue]) continue;
-        }
+        struct stat info;
+        if (!DLCCacheFile(path, &info)) continue;
+        if (keepSaved && DLCFileIsSaved(path)) continue;
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
     }
 }
@@ -567,9 +896,13 @@ static void DLCApplyRequestedCacheReset(void) {
         DLCAdvanceCacheEpoch();
         DLCClearCacheFiles(root, NO);
     }
-    [@{@"generation":@(MAX(requested, processed))} writeToFile:marker atomically:YES];
+    if (!state || reset) [@{@"generation":@(MAX(requested, processed))} writeToFile:marker atomically:YES];
     DLCUnlockCache(lock);
-    if (reset) DLCInvalidateLookups();
+    // another process may have cleared the files already; this one still has to forget its failed songs.
+    static NSUInteger seen;
+    static BOOL started;
+    if (reset || (started && requested > seen)) DLCInvalidateLookups();
+    seen = MAX(seen, requested); started = YES;
 }
 static void DLCCacheResetRequested(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef info) {
     [DLLyricsEngine.sharedEngine reloadPreferences];
@@ -621,29 +954,55 @@ static void DLCCacheResetRequested(CFNotificationCenterRef center, void *observe
             dispatch_async(dispatch_get_main_queue(), ^{ delivery(nil, YES, [NSError errorWithDomain:@"CoreLyrics" code:2 userInfo:@{NSLocalizedDescriptionKey:@"Song title and artist are required."}]); });
             return;
         }
+        // leaving a failed track and coming back is what re-arms its lookup.
+        for (NSString *failedKey in [gRetryAfter.allKeys copy]) if (![failedKey hasPrefix:key]) [gRetryAfter removeObjectForKey:failedKey];
+        static NSString *previousKey;
+        static NSTimeInterval previousChange = -1000;
+        BOOL skipping = previousKey && ![previousKey isEqualToString:key] && requestedAt - previousChange < 2;
+        if (![previousKey isEqualToString:key]) { previousKey = key; previousChange = requestedAt; }
         DLCoreLookup *lookup = gLookups[key];
+        NSMutableDictionary<NSString *, DLLyricsUpdate> *subscribers = [NSMutableDictionary dictionaryWithObject:delivery forKey:token];
+        if (lookup && !lookup.result && lookup.track.hasNativeLineTiming && !selection.hasNativeLineTiming) {
+            // the running search looks for words only, which is not enough for a client without lines of its own.
+            [subscribers addEntriesFromDictionary:lookup.subscribers];
+            [lookup.subscribers removeAllObjects];
+            DLCCancelLookup(lookup);
+            lookup = nil;
+        }
         if (lookup) {
             lookup.subscribers[token] = delivery;
             DLCSharedAddParticipant(lookup);
-            if (lookup.result) dispatch_async(dispatch_get_main_queue(), ^{ delivery(lookup.result, NO, nil); });
+            DLLyricsResult *current = lookup.result;
+            if (current) dispatch_async(dispatch_get_main_queue(), ^{ delivery(current, NO, nil); });
             return;
         }
-        DLLyricsResult *cached = DLCReadCache(selection);
-        DateLyricsDebugLog(@"[Cache:READ] hit=%d words=%d durationKnown=%d", cached != nil, cached.hasWordTiming, selection.duration > 0);
-        if (cached.hasWordTiming || (!gDateLyricsMusixmatchEnabled && cached)) {
-            dispatch_async(dispatch_get_main_queue(), ^{ delivery(cached, YES, nil); }); return;
+        NSDictionary *entry = DLCReadEntry(selection);
+        DLLyricsResult *cached = DLCUsableResult(selection, entry);
+        NSArray *providers = cached.hasWordTiming ? @[] : DLCProvidersToAsk(selection, cached, DLCSearchedServices(entry));
+        DateLyricsDebugLog(@"[Cache:READ] hit=%d words=%d durationKnown=%d servicesToAsk=%lu", cached != nil, cached.hasWordTiming, selection.duration > 0, (unsigned long)providers.count);
+        // nothing left to ask, or this song just failed: answer from the cache without a search.
+        BOOL settled = !providers.count || DLCFailedAlready(selection);
+        if (!settled) DLCStartReachability();
+        if (settled || !gDLCOnline) {
+            // offline is not a failure: do not try, do not show loading, and let the client ask again later.
+            NSError *error = cached ? nil : settled ? [NSError errorWithDomain:@"CoreLyrics" code:3 userInfo:@{NSLocalizedDescriptionKey:@"No lyrics are available for this song."}] :
+                [NSError errorWithDomain:@"CoreLyrics" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Offline."}];
+            dispatch_async(dispatch_get_main_queue(), ^{ for (DLLyricsUpdate waiting in subscribers.allValues) waiting(cached, YES, error); }); return;
         }
-        if ([gRetryAfter[key] doubleValue] > NSDate.date.timeIntervalSince1970 || !gDateLyricsMusixmatchEnabled) {
-            dispatch_async(dispatch_get_main_queue(), ^{ delivery(cached, YES, cached ? nil : [NSError errorWithDomain:@"CoreLyrics" code:3 userInfo:@{NSLocalizedDescriptionKey:@"No cached lyrics are available."}]); }); return;
-        }
-        lookup = [DLCoreLookup new]; lookup.startedAt = requestedAt; lookup.startedCPU = gPerformanceLogging ? DLCProcessCPU() : 0; lookup.track = selection; lookup.result = cached;
+        lookup = [DLCoreLookup new]; lookup.startedAt = requestedAt; lookup.startedCPU = gPerformanceLogging ? DLCProcessCPU() : 0;
+        lookup.track = selection; lookup.result = cached; lookup.providers = providers; lookup.subscribers = subscribers;
+        lookup.tasks = [NSMutableDictionary dictionary];
+        lookup.retryProviders = [NSMutableSet set]; lookup.answered = [NSMutableSet set];
         DLCPerformance(@"lookup-start", lookup);
-        lookup.subscribers = [NSMutableDictionary dictionaryWithObject:delivery forKey:token];
-        lookup.retryProviders = [NSMutableSet set];
-        lookup.tasks = [NSMutableDictionary dictionary]; lookup.providers = [DateLyricsActiveProviders() copy];
         gLookups[key] = lookup;
         if (cached) DLCNotify(lookup, NO, nil);
-        DLCSharedStart(lookup);
+        if (!skipping) { DLCSharedStart(lookup); return; }
+        // someone is skipping through songs: search only for the one they stop at.
+        __weak DLCoreLookup *weakLookup = lookup;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), gLyricsQueue, ^{
+            DLCoreLookup *settledOn = weakLookup;
+            if (settledOn && gLookups[key] == settledOn) DLCSharedStart(settledOn);
+        });
     });
     return subscription;
 }
@@ -675,7 +1034,7 @@ static void DLCCacheResetRequested(CFNotificationCenterRef center, void *observe
             DLLyricsResult *replacement = [DLLyricsResult new];
             replacement.lines = active.result.lines; replacement.provider = active.result.provider;
             replacement.hasWordTiming = active.result.hasWordTiming;
-            replacement.relaxedMatch = active.result.relaxedMatch; replacement.savedOffline = saved;
+            replacement.relaxedMatch = active.result.relaxedMatch; replacement.otherLength = active.result.otherLength; replacement.savedOffline = saved;
             active.result = replacement;
         }
         dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });

@@ -1,13 +1,13 @@
 Package: com.shalamand3r.corelyrics
 Name: CoreLyrics
-Version: 1.0.7
+Version: 2.0
 Architecture: iphoneos-arm64
-Description: Shared lyric fetching and offline storage for DateLyrics and LyricBridge.
+Description: Finds lyrics for DateLyrics and LyricBridge, and keeps them for offline use.
 Depends: firmware (>= 16.0)
 Conflicts: com.shalamand3r.datelyrics (<< 4.0.9)
 Breaks: com.shalamand3r.datelyrics (<< 4.0.9)
 Maintainer: shalamand3r
 Author: shalamand3r
 Section: Libraries
-Icon: https://github.com/shalamand3r/shalamand3r.github.io/blob/main/icons/corelyrics.png?raw=true
-SileoDepiction: https://raw.githubusercontent.com/shalamand3r/shalamand3r.github.io/refs/heads/main/depictions/corelyrics.json
+Icon: https://shalamand3r.github.io/icons/corelyrics.png
+SileoDepiction: https://shalamand3r.github.io/depictions/corelyrics.json

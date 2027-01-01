@@ -20,7 +20,6 @@
 }
 @end
 
-static void DLCSharedTick(DLCoreLookup *lookup);
 static BOOL DLCSharedIsFollower(DLCoreLookup *lookup) {
     return lookup.sharedLease && lookup.sharedLease.ownerFD < 0;
 }
@@ -54,6 +53,12 @@ static BOOL DLCSharedPeers(DLCSharedLease *lease) {
     }
     return live;
 }
+// only a hint, so it needs no lock.
+static BOOL DLCSharedHasFollower(DLCSharedLease *lease) {
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:lease.directory error:nil])
+        if ([name hasSuffix:@".peer"] && ![name isEqualToString:lease.participant.lastPathComponent]) return YES;
+    return NO;
+}
 static void DLCSharedClean(DLCSharedLease *lease) {
     int fd = DLCSharedOpen([lease.directory stringByAppendingPathComponent:@"owner.lock"]);
     if (fd < 0) return;
@@ -74,10 +79,11 @@ static void DLCSharedDropParticipantLocked(DLCSharedLease *lease) {
 static void DLCSharedDropParticipant(DLCoreLookup *lookup) {
     DLCSharedLease *lease = lookup.sharedLease;
     if (!lease) return;
+    // taking back one's own file is safe without the lock, and must not be put off: this process
+    // would otherwise count itself as somebody who still waits.
     int gate = DLCLockCache(DLCCacheRoot());
-    if (gate < 0) return;
     DLCSharedDropParticipantLocked(lease);
-    DLCUnlockCache(gate);
+    if (gate >= 0) DLCUnlockCache(gate);
 }
 static BOOL DLCSharedAddParticipantLocked(DLCSharedLease *lease) {
     if (lease.participantFD >= 0) return YES;
@@ -129,7 +135,7 @@ static void DLCSharedPublish(DLCoreLookup *lookup, BOOL finished, NSString *reas
     lease.status = [@{@"revision":NSUUID.UUID.UUIDString, @"heartbeat":@(CACurrentMediaTime()),
         @"finished":@(finished), @"finishedAt":@(finished ? CACurrentMediaTime() : 0),
         @"result":@(lookup.result != nil), @"words":@(lookup.result.hasWordTiming),
-        @"failed":@(reason.length && !lookup.result), @"transport":@(lookup.hadTransportFailure)} mutableCopy];
+        @"failed":@(reason.length && !lookup.result), @"transport":@(lookup.hadTransportFailure), @"offline":@(lookup.wasOffline)} mutableCopy];
     DLCSharedWrite(lease);
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.shalamand3r.corelyrics/LookupUpdated"), NULL, NULL, YES);
 }
@@ -148,9 +154,9 @@ static void DLCSharedDeliver(DLCoreLookup *lookup, NSDictionary *state, BOOL fin
     if (!finished) return;
     BOOL failed = [DateLyricsJSONNumber(state[@"failed"]) boolValue];
     lookup.hadTransportFailure = [DateLyricsJSONNumber(state[@"transport"]) boolValue];
-    if (failed && !lookup.hadTransportFailure && !lookup.result)
-        gRetryAfter[lookup.track.cacheKey] = @(NSDate.date.timeIntervalSince1970 + 900);
-    NSError *error = failed && !lookup.result ? [NSError errorWithDomain:@"CoreLyrics" code:1 userInfo:@{NSLocalizedDescriptionKey:@"All lyric providers exhausted"}] : nil;
+    lookup.wasOffline = [DateLyricsJSONNumber(state[@"offline"]) boolValue];
+    if (failed && !lookup.wasOffline && !lookup.result) DLCRecordMiss(DLCMissKey(lookup.track));
+    NSError *error = failed && !lookup.result ? [NSError errorWithDomain:@"CoreLyrics" code:lookup.wasOffline ? 4 : 1 userInfo:@{NSLocalizedDescriptionKey:@"All lyric providers exhausted"}] : nil;
     DLCPerformance(@"shared-finished", lookup);
     DLCNotify(lookup, YES, error);
     DLCCancelLookup(lookup);
@@ -162,19 +168,21 @@ static void DLCSharedTick(DLCoreLookup *lookup) {
     DLCSharedLease *lease = lookup.sharedLease;
     if (!DLCSharedHasConsumers(lookup)) { DLCCancelLookup(lookup); return; }
     if (lease.ownerFD >= 0) {
+        // the heartbeat is for other processes, so nothing is written while nobody else waits.
+        if (!DLCSharedHasFollower(lease)) return;
         lease.status[@"heartbeat"] = @(CACurrentMediaTime());
         DLCSharedWrite(lease);
         return;
     }
+    // without the lock this process cannot take over, but it can still read the state and give up in time.
     int gate = DLCLockCache(DLCCacheRoot());
-    if (gate < 0) return;
-    int fd = DLCSharedOpen([lease.directory stringByAppendingPathComponent:@"owner.lock"]);
+    int fd = gate < 0 ? -1 : DLCSharedOpen([lease.directory stringByAppendingPathComponent:@"owner.lock"]);
     BOOL claimed = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
     NSDictionary *state = DLCSharedRead(lease);
     if (claimed) lease.ownerFD = fd;
     else if (fd >= 0) close(fd);
-    DLCUnlockCache(gate);
-    BOOL finished = claimed && [DateLyricsJSONNumber(state[@"finished"]) boolValue] &&
+    if (gate >= 0) DLCUnlockCache(gate);
+    BOOL finished = [DateLyricsJSONNumber(state[@"finished"]) boolValue] &&
         DateLyricsJSONDouble(state[@"finishedAt"], 0) >= lookup.startedAt;
     if (finished) {
         DLLyricsResult *cached = DLCReadCache(lookup.track);
@@ -199,7 +207,8 @@ static void DLCSharedTick(DLCoreLookup *lookup) {
         lease.revision = revision;
         DLCSharedDeliver(lookup, state, NO);
     }
-    NSTimeInterval heartbeat = DateLyricsJSONDouble(state[@"heartbeat"], lookup.startedAt);
+    // the owner starts its heartbeat once it notices this process, so count from joining at the earliest.
+    NSTimeInterval heartbeat = MAX(DateLyricsJSONDouble(state[@"heartbeat"], 0), lookup.startedAt);
     if (CACurrentMediaTime() - heartbeat > 6) {
         // a suspended owner still holds its lock; use independent work rather than wait forever.
         DateLyricsDebugLog(@"[Lookup:SHARED] fallback=unresponsive-owner");
@@ -217,7 +226,7 @@ static void DLCSharedStart(DLCoreLookup *lookup) {
     int gate = DLCLockCache(DLCCacheRoot());
     lookup.cacheEpoch = DLCCacheEpoch();
     if (gate < 0) { DLCArmHedge(lookup); DLCFillProviders(lookup); return; }
-    NSData *identity = [NSJSONSerialization dataWithJSONObject:@[@1, lookup.track.cacheKey, DLCFetchConfiguration(), lookup.cacheEpoch] options:0 error:nil];
+    NSData *identity = [NSJSONSerialization dataWithJSONObject:@[@2, lookup.track.cacheKey, @(lookup.track.hasNativeLineTiming), DLCFetchConfiguration(), lookup.cacheEpoch] options:0 error:nil];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(identity.bytes, (CC_LONG)identity.length, digest);
     NSMutableString *key = [NSMutableString string];
@@ -243,7 +252,8 @@ static void DLCSharedStart(DLCoreLookup *lookup) {
     DateLyricsDebugLog(@"[Lookup:SHARED] joined");
     __weak DLCoreLookup *weakLookup = lookup;
     lease.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gLyricsQueue);
-    dispatch_source_set_timer(lease.timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+    // changes are announced by notification; the timer only notices a process that died or was frozen.
+    dispatch_source_set_timer(lease.timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(lease.timer, ^{ DLCoreLookup *active = weakLookup; if (active) DLCSharedTick(active); });
     dispatch_resume(lease.timer);
     DLCSharedTick(lookup);

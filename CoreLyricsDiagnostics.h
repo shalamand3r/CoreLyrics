@@ -1,16 +1,21 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <fcntl.h>
 #import <unistd.h>
 
 static inline NSArray<NSString *> *CLDiagnosticFilenames(void) {
-    return @[@"CoreLyrics-diagnostics.log", @"CoreLyrics-debug.log", @"CoreLyrics-performance.log", @"LyricBridge-debug.log", @"LyricBridge-performance.log"];
+    return @[@"CoreLyrics-diagnostics.log.1", @"CoreLyrics-diagnostics.log", @"CoreLyrics-debug.log", @"CoreLyrics-performance.log", @"LyricBridge-debug.log", @"LyricBridge-performance.log"];
 }
 static inline int CLDiagnosticLock(NSString *root) {
     if (![NSFileManager.defaultManager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil]) return -1;
     int descriptor = open([root stringByAppendingPathComponent:@".diagnostics.lock"].fileSystemRepresentation, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
-    if (descriptor >= 0 && flock(descriptor, LOCK_EX) != 0) { close(descriptor); return -1; }
+    // music can be paused while it holds the lock. give up after a second instead of hanging settings.
+    for (int tries = 0; descriptor >= 0 && flock(descriptor, LOCK_EX | LOCK_NB) != 0; tries++) {
+        if (tries == 20 || (errno != EWOULDBLOCK && errno != EINTR)) { close(descriptor); return -1; }
+        usleep(50000);
+    }
     return descriptor;
 }
 static inline void CLDiagnosticUnlock(int descriptor) { if (descriptor >= 0) { flock(descriptor, LOCK_UN); close(descriptor); } }
@@ -29,7 +34,11 @@ static inline void CLDiagnosticAppend(NSString *root, NSString *component, BOOL 
             if (timestamp >= cleared) {
                 NSString *line = [NSString stringWithFormat:@"[%@] %.3f pid=%d %@ %@\n", component, timestamp, getpid(), performance ? @"performance" : @"debug", message];
                 NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-                int file = open([root stringByAppendingPathComponent:filename].fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW, 0600);
+                NSString *path = [root stringByAppendingPathComponent:filename];
+                struct stat info; // logging left on must not fill the phone: start over at 2 mb and keep one old file.
+                if (lstat(path.fileSystemRepresentation, &info) == 0 && info.st_size > 2 * 1024 * 1024)
+                    rename(path.fileSystemRepresentation, [path stringByAppendingString:@".1"].fileSystemRepresentation);
+                int file = open(path.fileSystemRepresentation, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW, 0600);
                 if (file >= 0) {
                     const uint8_t *bytes = data.bytes; NSUInteger remaining = data.length;
                     while (remaining) { ssize_t count = write(file, bytes, remaining); if (count <= 0) break; bytes += count; remaining -= count; }

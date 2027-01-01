@@ -1,6 +1,7 @@
 // datelyrics owns its presentation and legacy score files; corelyrics owns fetching.
 static NSMutableDictionary<NSNumber *, DLLyricsSubscription *> *gDateLyricsEngineSubscriptions;
 static BOOL DateLyricsMusixmatchTaskIsCurrent(DateLyricsMusixmatchTask *task);
+static void DateLyricsSearchAgainSoon(void);
 static BOOL DateLyricsShouldFetchMusixmatch(DateLyricsSyncTier appleTier) {
     if (!gDateLyricsMusixmatchEnabled) return NO;
     if (appleTier == DateLyricsSyncTierWord) return NO;
@@ -14,7 +15,7 @@ static BOOL DateLyricsShouldFetchMusixmatch(DateLyricsSyncTier appleTier) {
 static BOOL DateLyricsMusixmatchScoreWins(DateLyricsScore *incoming, DateLyricsSyncTier appleTier) {
     if (!incoming || incoming.lines.count == 0) return NO;
     if (appleTier == DateLyricsSyncTierLine) {
-        return incoming.hasWordTiming;
+        return incoming.hasWordTiming && ![incoming.source isEqualToString:@"musixmatch-length"];
     }
     return YES;
 }
@@ -31,13 +32,14 @@ static void DateLyricsRemoveMusixmatchLoadingScore(NSInteger storeID) {
 
 static void DateLyricsWriteMusixmatchLoadingScore(DateLyricsMusixmatchTask *task, NSInteger step, NSInteger total) {
     if (!task || task.storeID <= 0 || task.appleTier == DateLyricsSyncTierLine || task.hasUsableLines) return;
+    if (DateLyricsScoreAtPath(DateLyricsAppleScorePath(task.storeID))) return; // apple answered in the meantime
     NSTimeInterval end = task.duration > 1.0 ? task.duration : 3600.0;
     NSString *text = @"Loading…";
     DateLyricsWriteScoreJSON(task.storeID, @[@{
         @"begin": @0.0,
         @"end": @(end),
         @"text": text
-    }], NO, @"musixmatch-loading");
+    }], NO, @"musixmatch-loading", task.duration);
 }
 
 static void DateLyricsScheduleMusixmatchLoadingScore(DateLyricsMusixmatchTask *task) {
@@ -54,15 +56,13 @@ static void DateLyricsScheduleMusixmatchLoadingScore(DateLyricsMusixmatchTask *t
 
         task.hasShownLoading = YES;
         DateLyricsWriteMusixmatchLoadingScore(task, task.currentProviderIndex, task.totalProviders);
-        DateLyricsDebugLog(@"[Musixmatch] showing delayed loading indicator (%ld/%ld) storeID=%ld",
-                           (long)task.currentProviderIndex, (long)task.totalProviders, (long)storeID);
     });
 }
 
 static BOOL DateLyricsMusixmatchTaskIsCurrent(DateLyricsMusixmatchTask *task) {
     return task && task.cacheGeneration == gDateLyricsCacheGeneration &&
         task.musixmatchGeneration == gDateLyricsMusixmatchGeneration &&
-        gDateLyricsEnabled && DateLyricsMusixmatchAllowedForTrack(task.storeID) &&
+        gDateLyricsEnabled && gDateLyricsMusixmatchEnabled &&
         (!DateLyricsIsExternalTrack(task.storeID) || task.storeID == gDateLyricsSelectedExternalTrack) &&
         [gMusixmatchPendingTaskIDs[@(task.storeID)] isEqualToString:task.taskID];
 }
@@ -80,7 +80,8 @@ static void DateLyricsShareCachedScore(NSInteger storeID, NSString *title, NSStr
     NSData *data = DateLyricsStorageReadData(DateLyricsMusixmatchScorePath(storeID));
     if (!data.length || data.length > 4 * 1024 * 1024) return;
     NSDictionary *score = DateLyricsJSONDictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
-    if (![DateLyricsJSONString(score[@"kind"]) isEqualToString:@"score"] || DateLyricsJSONTrackID(score[@"trackId"]) != storeID) return;
+    if (![DateLyricsJSONString(score[@"kind"]) isEqualToString:@"score"] || DateLyricsJSONTrackID(score[@"trackId"]) != storeID ||
+        [score[@"source"] isEqual:@"musixmatch-length"]) return; // corelyrics keeps its own copy, marked as such
     DLLyricsTrack *track = [DLLyricsTrack trackWithTitle:title artist:artist duration:duration];
     track.album = album ?: @"";
     [DLLyricsEngine.sharedEngine importCachedLines:DateLyricsJSONArray(score[@"lines"]) forTrack:track relaxedMatch:[DateLyricsJSONString(score[@"source"]) isEqualToString:@"musixmatch-relaxed"]];
@@ -94,15 +95,18 @@ static void DateLyricsBeginSharedLookup(DateLyricsMusixmatchTask *task) {
     DLLyricsSubscription *subscription = [DLLyricsEngine.sharedEngine fetchTrack:track client:@"DateLyrics" update:^(DLLyricsResult *result, BOOL finished, NSError *error) {
         dispatch_async(gLyricsQueue, ^{
             if (!DateLyricsMusixmatchTaskIsCurrent(task)) return;
-            if (result.lines.count && (!result.relaxedMatch || gDateLyricsRelaxedMatching)) {
+            // older versions of corelyrics cannot tell.
+            BOOL otherLength = [result respondsToSelector:@selector(otherLength)] && result.otherLength;
+            // progress and completion can deliver the same result. only a new one is worth reading the files for.
+            BOOL news = !task.hasUsableLines || (result.hasWordTiming && !task.hasWordTiming);
+            if (news && result.lines.count && (!result.relaxedMatch || gDateLyricsRelaxedMatching)) {
                 DateLyricsScore *apple = DateLyricsScoreAtPath(DateLyricsAppleScorePath(task.storeID));
                 DateLyricsScore *cached = DateLyricsScoreAtPath(DateLyricsMusixmatchScorePath(task.storeID));
-                BOOL wins = !apple.hasWordTiming && (!apple.lines.count || result.hasWordTiming) &&
+                BOOL wins = !apple.hasWordTiming && (!apple.lines.count || (result.hasWordTiming && !otherLength)) &&
                     (!cached.hasWordTiming || result.hasWordTiming);
-                // progress and completion can deliver the same word result; publish it once.
-                if (wins && (!task.hasUsableLines || (result.hasWordTiming && !task.hasWordTiming))) {
+                if (wins) {
                     if (DateLyricsWriteScoreJSON(task.storeID, result.lines, result.hasWordTiming,
-                            result.relaxedMatch ? @"musixmatch-relaxed" : @"musixmatch")) {
+                            result.relaxedMatch ? @"musixmatch-relaxed" : otherLength ? @"musixmatch-length" : @"musixmatch", task.duration)) {
                         task.hasUsableLines = YES; task.hasWordTiming = result.hasWordTiming;
                     }
                 }
@@ -115,7 +119,10 @@ static void DateLyricsBeginSharedLookup(DateLyricsMusixmatchTask *task) {
             [gMusixmatchPendingTaskIDs removeObjectForKey:@(task.storeID)];
             [gDateLyricsEngineSubscriptions removeObjectForKey:@(task.storeID)];
             if (!task.hasUsableLines && error) {
-                gMusixmatchFailureRetryAfter[@(task.storeID)] = @(NSDate.date.timeIntervalSince1970 + 30);
+                // offline is not a failure, and changed service settings only stop the old search.
+                // anything else stays failed until the track changes.
+                if (error.code == NSURLErrorCancelled) DateLyricsSearchAgainSoon();
+                else if (error.code != 4) gMusixmatchFailureRetryAfter[@(task.storeID)] = @(1.0e12);
                 DateLyricsRemoveMusixmatchLoadingScore(task.storeID);
             }
         });

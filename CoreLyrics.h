@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, readonly) NSString *provider;
 @property (nonatomic, readonly) BOOL hasWordTiming;
 @property (nonatomic, readonly) BOOL relaxedMatch;
+// the lyrics come from a copy that is over three seconds longer or shorter. they do not fit on top of apple's lines.
+@property (nonatomic, readonly) BOOL otherLength;
 @property (nonatomic, readonly) BOOL savedOffline;
 - (NSData *)TTMLData;
 @end

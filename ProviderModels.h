@@ -1,6 +1,5 @@
 #pragma once
 #import <Foundation/Foundation.h>
-#import <math.h>
 
 typedef NS_ENUM(NSInteger, DateLyricsSyncTier) { DateLyricsSyncTierNone, DateLyricsSyncTierLine, DateLyricsSyncTierWord };
 @interface DLCoreProviderTask : NSObject
@@ -13,8 +12,6 @@ typedef NS_ENUM(NSInteger, DateLyricsSyncTier) { DateLyricsSyncTierNone, DateLyr
 @property (nonatomic, assign) BOOL refreshedToken;
 @property (nonatomic, assign) DateLyricsSyncTier appleTier;
 @property (nonatomic, assign) NSInteger commontrackID;
-
-@property (nonatomic, assign) NSUInteger cacheGeneration;
 @property (nonatomic, assign) NSUInteger musixmatchGeneration;
 @property (nonatomic, copy) NSString *taskID;
 @property (nonatomic, copy) NSString *provider;
@@ -28,8 +25,12 @@ typedef NS_ENUM(NSInteger, DateLyricsSyncTier) { DateLyricsSyncTierNone, DateLyr
 @property (nonatomic, assign) BOOL hasUsableLines;
 @property (nonatomic, assign) BOOL hasWordTiming;
 @property (nonatomic, assign) BOOL hadTransportFailure;
-@property (nonatomic, copy) NSDictionary *matchedTrack;
-@property (nonatomic, assign) BOOL relaxedMatch;
+@property (nonatomic, assign) BOOL wasOffline;
+@property (nonatomic, assign) BOOL timedOut;
+// answered: the service replied properly to every question. unclear: at least one reply was unusable.
+@property (nonatomic, assign) BOOL answered;
+@property (nonatomic, assign) BOOL unclear;
+@property (nonatomic, assign) BOOL relaxedMatch, otherLength;
 @end
 
 @interface DLCoreWord : NSObject
