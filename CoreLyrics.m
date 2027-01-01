@@ -312,14 +312,30 @@ static NSArray<NSArray<NSDictionary *> *> *DLCVoices(NSArray<NSDictionary *> *wo
     }
     return voices;
 }
+/// who sings a line, or nil for the main singer and for marks apple does not use
+static NSString *DLCLineSinger(NSDictionary *line) {
+    NSString *singer = DateLyricsJSONString(line[@"singer"]);
+    return [singer rangeOfString:@"^v[1-9][0-9]{0,4}$" options:NSRegularExpressionSearch].length && ![singer isEqualToString:@"v1"] ? singer : nil;
+}
+static NSString *DLCLineSingerType(NSDictionary *line) {
+    NSString *type = DateLyricsJSONString(line[@"singerType"]);
+    return [@[@"person", @"group", @"other"] containsObject:type ?: @""] ? type : @"person";
+}
 @implementation DLLyricsResult
 - (NSData *)TTMLData {
     double duration = 0;
     for (NSDictionary *line in self.lines) duration = MAX(duration, [line[@"end"] doubleValue]);
-    NSMutableString *xml = [NSMutableString stringWithFormat:@"<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\" xml:lang=\"und\" itunes:timing=\"%@\"><head><metadata><ttm:agent type=\"person\" xml:id=\"v1\"/></metadata></head><body dur=\"%.3f\"><div begin=\"0.000\" end=\"%.3f\">", self.hasWordTiming ? @"Word" : @"Line", duration, duration];
+    NSMutableString *singers = [NSMutableString string]; NSMutableSet *named = [NSMutableSet set];
+    for (NSDictionary *line in self.lines) {
+        NSString *singer = DLCLineSinger(line);
+        if (!singer || [named containsObject:singer]) continue;
+        [named addObject:singer];
+        [singers appendFormat:@"<ttm:agent type=\"%@\" xml:id=\"%@\"/>", DLCLineSingerType(line), singer];
+    }
+    NSMutableString *xml = [NSMutableString stringWithFormat:@"<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\" xmlns:ttm=\"http://www.w3.org/ns/ttml#metadata\" xml:lang=\"und\" itunes:timing=\"%@\"><head><metadata><ttm:agent type=\"person\" xml:id=\"v1\"/>%@</metadata></head><body dur=\"%.3f\"><div begin=\"0.000\" end=\"%.3f\">", self.hasWordTiming ? @"Word" : @"Line", singers, duration, duration];
     NSUInteger index = 0;
     for (NSDictionary *line in self.lines) {
-        [xml appendFormat:@"<p begin=\"%.3f\" end=\"%.3f\" itunes:key=\"L%lu\" ttm:agent=\"v1\">", [line[@"begin"] doubleValue], [line[@"end"] doubleValue], (unsigned long)++index];
+        [xml appendFormat:@"<p begin=\"%.3f\" end=\"%.3f\" itunes:key=\"L%lu\" ttm:agent=\"%@\">", [line[@"begin"] doubleValue], [line[@"end"] doubleValue], (unsigned long)++index, DLCLineSinger(line) ?: @"v1"];
         NSArray *words = line[@"words"];
         if (!words.count) [xml appendString:DLCXMLText(line[@"text"])];
         NSArray<NSArray<NSDictionary *> *> *voices = words.count ? DLCVoices(words) : nil;
@@ -430,6 +446,7 @@ static NSArray *DLCValidatedLines(id raw) {
             if (![assembled isEqualToString:text]) return nil;
             valid[@"words"] = words;
         }
+        if (DLCLineSinger(line)) { valid[@"singer"] = DLCLineSinger(line); valid[@"singerType"] = DLCLineSingerType(line); }
         [lines addObject:valid];
     }
     return lines;
@@ -614,6 +631,7 @@ static BOOL DLCPublishLines(NSInteger lookupID, NSArray<DLCoreLine *> *lines, BO
         for (DLCoreWord *word in line.words)
             [words addObject:@{@"b":@(word.begin), @"e":@(word.end), @"t":word.text ?: @"", @"s":word.separatorBefore ?: @"", @"bg":@(word.isBackground)}];
         if (words.count) item[@"words"] = words;
+        if (line.singer) { item[@"singer"] = line.singer; item[@"singerType"] = line.singerType; }
         [serialized addObject:item];
     }
     NSArray *valid = DLCValidatedLines(serialized);

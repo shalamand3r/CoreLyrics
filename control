@@ -1,8 +1,8 @@
 Package: com.shalamand3r.corelyrics
 Name: CoreLyrics
-Version: 2.0
+Version: 2.0.1
 Architecture: iphoneos-arm64
-Description: Finds lyrics for DateLyrics and LyricBridge, and keeps them for offline use.
+Description: Finds and saves lyrics for DateLyrics and LyricBridge!
 Depends: firmware (>= 16.0)
 Conflicts: com.shalamand3r.datelyrics (<< 4.0.9)
 Breaks: com.shalamand3r.datelyrics (<< 4.0.9)

@@ -1,7 +1,16 @@
-# CoreLyrics
+# CoreLyrics 📁
 ### Finds and saves lyrics for DateLyrics and LyricBridge!
 
-CoreLyrics is installed automatically with [DateLyrics](https://github.com/shalamand3r/DateLyrics) or [LyricBridge](https://github.com/shalamand3r/LyricBridge). There's nothing to set up.
+CoreLyrics looks up the lyrics for both tweaks and keeps them on your iPhone. It's installed automatically with either one, and there's nothing to set up.
+
+---
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="CoreLyricsIconDark.webp">
+    <img src="CoreLyricsIconLight.webp" width="280" alt="CoreLyrics icon" style="border-radius: 18px;">
+  </picture>
+</p>
 
 ---
 
@@ -15,9 +24,17 @@ Download from **[Releases](https://github.com/shalamand3r/CoreLyrics/releases)**
 
 ## What it does
 
-- **Finds lyrics:** from Musixmatch, LRCLIB, Megalobiz, NetEase, and QQ Music
-- **Saves them:** so they also work offline
-- **Shares them:** both tweaks use the same lyrics, so a song is only looked up once
+- **Finds lyrics:** word by word when a service has them, line by line otherwise.
+- **Shares them:** both tweaks use the same lyrics, so a song is only looked up once.
+- **Works offline:** lyrics are saved after they're found once.
+
+Lyrics come from **Musixmatch**, **LRCLIB**, **Megalobiz**, **NetEase**, and **QQ Music**.
+
+---
+
+## Works with DateLyrics and LyricBridge
+
+[DateLyrics](https://github.com/shalamand3r/DateLyrics) shows lyrics on the Lock Screen, and [LyricBridge](https://github.com/shalamand3r/LyricBridge) adds them to Apple Music's own lyrics view. CoreLyrics has no settings of its own. You choose the lyrics services and clear saved lyrics in the settings of either tweak.
 
 ---
 
@@ -32,6 +49,6 @@ gmake package
 ---
 
 <p align="center">
-  <a href="https://github.com/shalamand3r/CoreLyrics/releases"><img src="https://img.shields.io/github/downloads/shalamand3r/CoreLyrics/total?style=plastic&logo=github&label=Downloads&color=ff80bd"></a>
+  <a href="https://github.com/shalamand3r/CoreLyrics/releases"><img src="https://img.shields.io/github/downloads/shalamand3r/CoreLyrics/total?style=plastic&logo=github&label=Downloads&color=ff86c0"></a>
   <a href="https://ko-fi.com/shalamand3r"><img src="https://img.shields.io/badge/Support%20me-ff5e5b?style=plastic&logo=kofi&labelColor=555" alt="Support me on Ko-fi"></a>
 </p>

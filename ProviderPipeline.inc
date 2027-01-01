@@ -1276,9 +1276,150 @@ static void DateLyricsMusixmatchEnsureToken(DateLyricsMusixmatchTask *task, BOOL
     DateLyricsMusixmatchBeginTokenLoad();
 }
 
+// only the letters and digits, as the same words can have other signs and spaces
+// main gets the ones outside of brackets, starts the ones that begin a word
+static NSString *DateLyricsSungLetters(NSString *text, NSMutableIndexSet *main, NSMutableIndexSet *starts) {
+    text = [text stringByFoldingWithOptions:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch | NSWidthInsensitiveSearch locale:nil];
+    NSMutableIndexSet *aside = [NSMutableIndexSet indexSet];
+    for (NSValue *range in main ? DateLyricsBracketedRanges(text, NO) : @[]) [aside addIndexesInRange:range.rangeValue];
+    NSMutableString *letters = [NSMutableString stringWithCapacity:text.length];
+    NSCharacterSet *wanted = NSCharacterSet.alphanumericCharacterSet;
+    BOOL inside = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar sign = [text characterAtIndex:i];
+        if (![wanted characterIsMember:sign]) { inside = NO; continue; }
+        if (![aside containsIndex:i]) [main addIndex:letters.length];
+        if (!inside) [starts addIndex:letters.length];
+        inside = YES;
+        [letters appendFormat:@"%C", sign];
+    }
+    return letters;
+}
+// where every line is in the text, not found for the ones that are not. the same words can be there many times,
+// so this takes the places in order that together cover the most letters
+static NSArray<NSValue *> *DateLyricsPlacesInText(NSArray<NSString *> *lines, NSString *text, NSIndexSet *starts) {
+    NSUInteger size = text.length, width = size + 1;
+    if (!size || lines.count * width > 2500000) return nil; // no song is that long
+    NSArray<NSNumber *> *(^hits)(NSString *, NSRange) = ^(NSString *line, NSRange area) {
+        NSMutableArray<NSNumber *> *found = [NSMutableArray array];
+        while (line.length && area.length >= line.length) {
+            NSRange hit = [text rangeOfString:line options:NSLiteralSearch range:area];
+            if (!hit.length) break;
+            if ([starts containsIndex:hit.location] && (NSMaxRange(hit) == size || [starts containsIndex:NSMaxRange(hit)])) [found addObject:@(hit.location)];
+            area = NSMakeRange(hit.location + 1, NSMaxRange(area) - hit.location - 1);
+        }
+        return found;
+    };
+    // the row of a line has the most letters that fit before every place, with that line and the ones above it
+    NSMutableData *table = [NSMutableData dataWithLength:(lines.count + 1) * width * sizeof(uint32_t)];
+    uint32_t *most = table.mutableBytes;
+    if (!most) return nil;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        uint32_t *before = most + i * width, *row = before + width;
+        memcpy(row, before, width * sizeof(uint32_t));
+        NSUInteger length = lines[i].length;
+        for (NSNumber *hit in hits(lines[i], NSMakeRange(0, size))) {
+            NSUInteger place = hit.unsignedIntegerValue;
+            row[place + length] = MAX(row[place + length], before[place] + (uint32_t)length);
+        }
+        for (NSUInteger p = 1; p < width; p++) row[p] = MAX(row[p], row[p - 1]);
+    }
+    NSMutableArray<NSValue *> *places = [NSMutableArray array];
+    NSMutableIndexSet *taken = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = lines.count, p = size; i-- > 0;) {
+        uint32_t *before = most + i * width, *row = before + width;
+        NSRange place = NSMakeRange(NSNotFound, 0);
+        if (row[p] > before[p]) {
+            while (p && row[p - 1] == row[p]) p--;
+            p -= lines[i].length;
+            place = NSMakeRange(p, lines[i].length);
+            [taken addIndexesInRange:place];
+        }
+        [places insertObject:[NSValue valueWithRange:place] atIndex:0];
+    }
+    // two voices at once can be timed the other way round, so a line that is left can be close by
+    NSUInteger near = 0;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        if (places[i].rangeValue.length) { near = NSMaxRange(places[i].rangeValue); continue; }
+        NSUInteger from = near - MIN(near, 120);
+        for (NSNumber *hit in hits(lines[i], NSMakeRange(from, MIN(size, near + 120) - from))) {
+            NSRange place = NSMakeRange(hit.unsignedIntegerValue, lines[i].length);
+            if ([taken intersectsIndexesInRange:place]) continue;
+            places[i] = [NSValue valueWithRange:place]; [taken addIndexesInRange:place];
+            break;
+        }
+    }
+    return places;
+}
+// the artists of one part. more than one sing together, and a part without any stays unknown
+static NSString *DateLyricsPartSingers(NSDictionary *part) {
+    NSMutableSet<NSString *> *artists = [NSMutableSet set]; BOOL talking = NO;
+    for (id entry in DateLyricsJSONArray(part[@"performers"])) {
+        NSDictionary *performer = DateLyricsJSONDictionary(entry);
+        NSString *name = DateLyricsJSONString(performer[@"fqid"]), *type = DateLyricsJSONString(performer[@"type"]);
+        if ([type isEqualToString:@"artist"]) { if (name.length) [artists addObject:name]; }
+        else talking |= [@[@"unknown", @"voice_over"] containsObject:type ?: @""]; // a voice that is none of the artists
+    }
+    if (!artists.count) return talking ? @"other" : @"";
+    return artists.count > 1 ? @"group" : artists.anyObject;
+}
+// musixmatch tells who sings which piece of the text, apple wants it for every line
+static void DateLyricsMusixmatchMarkSingers(NSArray<DateLyricsTimedLine *> *lines, NSDictionary *singers) {
+    NSMutableString *text = [NSMutableString string];
+    NSMutableIndexSet *starts = [NSMutableIndexSet indexSet];
+    NSMutableArray<NSString *> *owners = [NSMutableArray array]; // one for every letter
+    for (id entry in DateLyricsJSONArray(singers[@"content"])) {
+        NSDictionary *part = DateLyricsJSONDictionary(entry);
+        NSMutableIndexSet *words = [NSMutableIndexSet indexSet];
+        NSString *letters = DateLyricsSungLetters(DateLyricsJSONString(part[@"snippet"]) ?: @"", nil, words), *owner = DateLyricsPartSingers(part);
+        [words shiftIndexesStartingAtIndex:0 by:(NSInteger)text.length];
+        [starts addIndexes:words];
+        [text appendString:letters];
+        for (NSUInteger i = 0; i < letters.length; i++) [owners addObject:owner];
+    }
+    NSMutableArray<NSString *> *wanted = [NSMutableArray array], *sung = [NSMutableArray array];
+    NSMutableArray<NSIndexSet *> *mains = [NSMutableArray array];
+    for (DateLyricsTimedLine *line in lines) {
+        NSMutableIndexSet *main = [NSMutableIndexSet indexSet];
+        [wanted addObject:DateLyricsSungLetters(line.text ?: @"", main, nil)]; [mains addObject:main];
+    }
+    NSArray<NSValue *> *places = DateLyricsPlacesInText(wanted, text, starts);
+    if (!places) return;
+    NSUInteger known = 0, asked = 0;
+    for (NSUInteger index = 0; index < lines.count; index++) {
+        NSRange place = places[index].rangeValue;
+        NSString *best = @"";
+        NSCountedSet<NSString *> *votes = [NSCountedSet set];
+        for (NSUInteger i = 0; i < place.length; i++) {
+            NSString *owner = owners[place.location + i];
+            if (!owner.length || (mains[index].count && ![mains[index] containsIndex:i])) continue;
+            [votes addObject:owner];
+            if ([votes countForObject:owner] > [votes countForObject:best]) best = owner;
+        }
+        asked += wanted[index].length > 0; known += place.length > 0;
+        // an unknown line stays with the singer before it
+        [sung addObject:best.length ? best : sung.lastObject ?: @""];
+    }
+    if (known * 5 < asked * 4) return; // another text, so these would be guesses
+    NSMutableSet<NSString *> *voices = [NSMutableSet setWithArray:sung];
+    [voices removeObject:@""];
+    if (voices.count < 2) return;
+    NSMutableArray<NSString *> *artists = [NSMutableArray array];
+    for (NSString *owner in sung)
+        if (owner.length && ![@[@"group", @"other"] containsObject:owner] && ![artists containsObject:owner]) [artists addObject:owner];
+    [lines enumerateObjectsUsingBlock:^(DateLyricsTimedLine *line, NSUInteger index, __unused BOOL *stop) {
+        NSString *owner = sung[index];
+        NSUInteger number = [artists indexOfObject:owner];
+        if ([owner isEqualToString:@"group"]) { line.singer = @"v1000"; line.singerType = @"group"; }
+        else if ([owner isEqualToString:@"other"]) { line.singer = @"v2000"; line.singerType = @"other"; }
+        else if (number != NSNotFound && number > 0) { line.singer = [NSString stringWithFormat:@"v%lu", (unsigned long)number + 1]; line.singerType = @"person"; }
+    }];
+}
+
 static BOOL DateLyricsMusixmatchPublishSubtitle(DateLyricsMusixmatchTask *task) {
     if (task.hasUsableLines || task.appleTier == DateLyricsSyncTierLine) return NO;
     NSArray *lines = DateLyricsMusixmatchLinesFromLRC(task.subtitleBody, task.duration);
+    DateLyricsMusixmatchMarkSingers(lines, task.singers);
     BOOL published = DateLyricsPublishProviderLines(task, lines);
     if (published) DateLyricsDebugLog(@"[Musixmatch] showing line timing while checking word timing storeID=%ld", (long)task.storeID);
     return published;
@@ -1326,6 +1467,7 @@ static BOOL DateLyricsMusixmatchPublishRichsync(DateLyricsMusixmatchTask *task, 
     double off = known ? DateLyricsDurationDifference(@(length), task) : 0.0;
     if (off > (task.appleTier == DateLyricsSyncTierLine ? 3.0 : 6.0)) return NO; // apple's own lines fit better
     NSArray<DateLyricsTimedLine *> *lines = DateLyricsMusixmatchLinesFromBody(DateLyricsMusixmatchFindJSONValue(json, @"richsync_body"), task.duration);
+    DateLyricsMusixmatchMarkSingers(lines, task.singers);
     BOOL hasWordTiming = NO;
     for (DateLyricsTimedLine *line in lines) hasWordTiming |= line.words.count > 0;
     DateLyricsDebugLog(@"[Musixmatch] rich-sync parsedLines=%lu words=%d", (unsigned long)lines.count, hasWordTiming);
@@ -1373,11 +1515,12 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
     }
     NSDictionary *query = task.searchQueries[task.searchIndex];
     NSString *queryTitle = query[@"title"], *queryArtist = query[@"artist"];
-    task.subtitleBody = nil;
+    task.subtitleBody = nil; task.singers = nil;
     task.commontrackID = 0;
     NSMutableDictionary *parameters = [@{
         @"namespace": @"lyrics_richsynched",
         @"subtitle_format": @"lrc",
+        @"part": @"track_performer_tagging",
         @"q_track": queryTitle,
         @"q_artist": queryArtist,
         @"q_album": query[@"album"],
@@ -1447,6 +1590,7 @@ static void DateLyricsMusixmatchFetchMacro(DateLyricsMusixmatchTask *task) {
             double linesOff = DateLyricsDurationDifference(lineLength, task), wordsOff = DateLyricsDurationDifference(wordLength, task);
             task.otherLength = linesOff > 3.0;
             task.commontrackID = DateLyricsJSONTrackID(track[@"commontrack_id"]);
+            task.singers = DateLyricsJSONDictionary(track[@"performer_tagging"]);
             id subtitleBody = DateLyricsMusixmatchFindJSONValue(json, @"subtitle_body");
             task.subtitleBody = [subtitleBody isKindOfClass:NSString.class] && (linesOff <= 6.0 || linesOff == DBL_MAX) ? subtitleBody : nil;
             BOOL hasRichsync = DateLyricsJSONNumber(track[@"has_richsync"]).boolValue;
