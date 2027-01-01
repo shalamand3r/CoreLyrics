@@ -9,6 +9,7 @@ typedef NS_ENUM(NSInteger, DateLyricsSyncTier) { DateLyricsSyncTierNone, DateLyr
 @property (nonatomic, copy) NSString *album;
 @property (nonatomic, assign) NSTimeInterval duration;
 @property (nonatomic, copy) NSString *subtitleBody;
+@property (nonatomic, copy) NSDictionary *singers; // who sings what, as musixmatch tells it
 @property (nonatomic, assign) BOOL refreshedToken;
 @property (nonatomic, assign) DateLyricsSyncTier appleTier;
 @property (nonatomic, assign) NSInteger commontrackID;
@@ -47,4 +48,6 @@ typedef NS_ENUM(NSInteger, DateLyricsSyncTier) { DateLyricsSyncTierNone, DateLyr
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, strong) NSArray<DLCoreWord *> *words;
 @property (nonatomic, assign) BOOL canonicalMapped;
+// apple's mark for who sings the line, like "v2000" and "other". nil for the main singer
+@property (nonatomic, copy) NSString *singer, *singerType;
 @end
